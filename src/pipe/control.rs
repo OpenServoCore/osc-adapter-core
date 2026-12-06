@@ -1,0 +1,254 @@
+//! Endpoint 0: the descriptors and the state of the control transfer in
+//! progress. The pipe answers each request (`Pipe::on_setup`); this file
+//! holds what it answers with.
+//!
+//! Identity: 1209:0001 is pid.codes' testing PID, for pre-release use only.
+//! The switch to a permanent PID must bump bcdDevice, because Windows caches
+//! MS OS descriptors per VID, PID and bcdDevice. MS OS 2.0 rides the BOS so
+//! WinUSB binds without a driver install. macOS and Linux ignore it.
+
+use osc_adapter_link::usb::{PID, VID};
+
+/// Endpoint 0 packet size, and the size of the provider's endpoint 0
+/// buffer.
+pub const EP0_MPS: usize = 64;
+pub(super) const BULK_MPS_HS: usize = 512;
+pub(super) const BULK_MPS_FS: usize = 64;
+
+/// MS OS 2.0 vendor code (arbitrary, echoed from the BOS platform blob).
+pub(super) const MS_VENDOR_CODE: u8 = 0x20;
+
+const DESC_DEVICE: u8 = 1;
+const DESC_CONFIG: u8 = 2;
+const DESC_STRING: u8 = 3;
+const DESC_QUALIFIER: u8 = 6;
+const DESC_OTHER_SPEED: u8 = 7;
+const DESC_BOS: u8 = 0x0F;
+
+#[rustfmt::skip]
+const DEVICE_DESC: [u8; 18] = [
+    18, DESC_DEVICE,
+    0x10, 0x02,             // bcdUSB 2.10 (BOS-capable)
+    // Class at the interface, 00 here: a device-level vendor class gets no
+    // OS composite driver, so nothing ever configures it (measured).
+    0x00, 0x00, 0x00,
+    EP0_MPS as u8,
+    (VID & 0xFF) as u8, (VID >> 8) as u8,
+    (PID & 0xFF) as u8, (PID >> 8) as u8,
+    0x00, 0x01,             // bcdDevice 1.00
+    1, 2, 3,                // manufacturer / product / serial strings
+    1,                      // one configuration
+];
+
+#[rustfmt::skip]
+const QUALIFIER_DESC: [u8; 10] = [
+    10, DESC_QUALIFIER,
+    0x00, 0x02,             // bcdUSB 2.00
+    0x00, 0x00, 0x00,
+    EP0_MPS as u8,
+    1, 0,
+];
+
+/// Config + interface + two bulk endpoints; `mps` is speed-dependent,
+/// `max_power` in units of 2 mA.
+fn config_desc(dst: &mut [u8], mps: usize, max_power: u8) -> usize {
+    #[rustfmt::skip]
+    let desc: [u8; 32] = [
+        9, DESC_CONFIG, 32, 0,
+        1,                  // one interface
+        1,                  // bConfigurationValue
+        0,
+        0x80,               // bus powered
+        max_power,
+        // interface 0: osc-host, vendor class
+        9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 4,
+        // EP1 OUT bulk
+        7, 5, 0x01, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
+        // EP1 IN bulk
+        7, 5, 0x81, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
+    ];
+    dst[..32].copy_from_slice(&desc);
+    32
+}
+
+/// BOS with the MS OS 2.0 platform capability (UUID per Microsoft spec).
+#[rustfmt::skip]
+const BOS_DESC: [u8; 33] = [
+    5, DESC_BOS, 33, 0, 1,
+    28, 0x10, 0x05, 0x00,
+    // MS OS 2.0 platform capability UUID D8DD60DF-4589-4CC7-9CD2-659D9E648A9F
+    0xDF, 0x60, 0xDD, 0xD8, 0x89, 0x45, 0xC7, 0x4C,
+    0x9C, 0xD2, 0x65, 0x9D, 0x9E, 0x64, 0x8A, 0x9F,
+    0x00, 0x00, 0x03, 0x06, // Windows 8.1+
+    (MS_OS_DESC_LEN & 0xFF) as u8, (MS_OS_DESC_LEN >> 8) as u8,
+    MS_VENDOR_CODE,
+    0,                      // no alternate enumeration
+];
+
+const MS_OS_DESC_LEN: usize = 10 + 20 + 132;
+
+/// MS OS 2.0 descriptor set: header + WINUSB compatible ID + the
+/// DeviceInterfaceGUIDs registry property clients enumerate by.
+pub(super) fn ms_os_desc(dst: &mut [u8]) -> usize {
+    let mut n = 0;
+    let mut put = |bytes: &[u8]| {
+        dst[n..n + bytes.len()].copy_from_slice(bytes);
+        n += bytes.len();
+    };
+    // set header
+    put(&[10, 0, 0x00, 0x00, 0x00, 0x00, 0x03, 0x06]);
+    put(&(MS_OS_DESC_LEN as u16).to_le_bytes());
+    // compatible ID: WINUSB
+    put(&[20, 0, 0x03, 0x00]);
+    put(b"WINUSB\0\0");
+    put(&[0; 8]);
+    // registry property: DeviceInterfaceGUIDs = REG_MULTI_SZ {GUID}
+    put(&(132u16).to_le_bytes());
+    put(&[0x04, 0x00, 0x07, 0x00, 42, 0]);
+    for c in "DeviceInterfaceGUIDs\0".bytes() {
+        put(&[c, 0]);
+    }
+    put(&(80u16).to_le_bytes());
+    for c in "{9db9fbf2-52f6-4e87-9d3d-6e8e29ef6b5e}\0\0".bytes() {
+        put(&[c, 0]);
+    }
+    debug_assert!(n == MS_OS_DESC_LEN);
+    n
+}
+
+const STR_MANUFACTURER: &str = "OpenServoCore";
+const STR_INTERFACE: &str = "osc-host";
+
+/// The longest serial number [`Identity`] takes, in bytes.
+pub const SERIAL_MAX: usize = 16;
+
+/// What the device descriptors say about the board the pipe runs on.
+pub struct Identity<'a> {
+    /// The product string.
+    pub product: &'static str,
+    /// The serial number, at most [`SERIAL_MAX`] bytes, such as the chip's
+    /// unique ID. The serial number string is its bytes in lowercase hex,
+    /// two digits each, in order.
+    pub serial: &'a [u8],
+    /// The largest current the board draws from the bus, in mA, at most
+    /// 500.
+    /// It counts what the board feeds its target, such as a powered rail.
+    pub max_power_ma: u16,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(super) enum Ep0 {
+    Idle,
+    /// Streaming `stage[pos..len]` to the host, 64 B per IN.
+    DataIn {
+        pos: usize,
+        len: usize,
+    },
+    /// Zero-length OUT closes an IN data phase.
+    StatusOut,
+    /// Zero-length IN closes a no-data request.
+    StatusIn,
+}
+
+pub(super) struct Control {
+    pub(super) state: Ep0,
+    /// The toggle of the next data-stage packet.
+    pub(super) tog: bool,
+    /// The data stage of the request in progress.
+    pub(super) stage: [u8; 256],
+    serial: heapless::Vec<u8, SERIAL_MAX>,
+    product: &'static str,
+    /// bMaxPower, in units of 2 mA.
+    max_power: u8,
+}
+
+impl Control {
+    pub(super) fn new(identity: &Identity) -> Self {
+        assert!(
+            identity.max_power_ma <= 500,
+            "USB 2.0 caps bMaxPower at 500 mA"
+        );
+        let Ok(serial) = heapless::Vec::from_slice(identity.serial) else {
+            panic!("a serial number past SERIAL_MAX");
+        };
+        Self {
+            state: Ep0::Idle,
+            tog: true,
+            stage: [0; 256],
+            serial,
+            product: identity.product,
+            max_power: (identity.max_power_ma / 2) as u8,
+        }
+    }
+
+    /// Writes descriptor `kind` number `idx` into the stage and returns its
+    /// length, or `None` for a descriptor the device does not have. A
+    /// device that cannot run at high speed has no qualifier.
+    pub(super) fn load_descriptor(
+        &mut self,
+        kind: u8,
+        idx: u8,
+        mps: usize,
+        high_speed_capable: bool,
+    ) -> Option<usize> {
+        match kind {
+            DESC_DEVICE => {
+                self.stage[..18].copy_from_slice(&DEVICE_DESC);
+                Some(18)
+            }
+            DESC_CONFIG => Some(config_desc(&mut self.stage, mps, self.max_power)),
+            DESC_QUALIFIER if high_speed_capable => {
+                self.stage[..10].copy_from_slice(&QUALIFIER_DESC);
+                Some(10)
+            }
+            // Other-speed operation is real but unadvertised; stalling the
+            // descriptor is spec-legal and hosts fall back cleanly.
+            DESC_OTHER_SPEED => None,
+            DESC_BOS => {
+                self.stage[..33].copy_from_slice(&BOS_DESC);
+                Some(33)
+            }
+            DESC_STRING => {
+                let n = match idx {
+                    0 => {
+                        self.stage[2..4].copy_from_slice(&[0x09, 0x04]); // en-US
+                        4
+                    }
+                    1 => self.utf16_string(STR_MANUFACTURER.as_bytes()),
+                    2 => self.utf16_string(self.product.as_bytes()),
+                    3 => self.serial_string(),
+                    4 => self.utf16_string(STR_INTERFACE.as_bytes()),
+                    _ => return None,
+                };
+                self.stage[0] = n as u8;
+                self.stage[1] = DESC_STRING;
+                Some(n)
+            }
+            _ => None,
+        }
+    }
+
+    /// The serial number in hex as a string descriptor body; returns the
+    /// total length.
+    fn serial_string(&mut self) -> usize {
+        let digits = b"0123456789abcdef";
+        let mut at = 2;
+        for &b in &self.serial {
+            for nibble in [b >> 4, b & 0xF] {
+                self.stage[at] = digits[nibble as usize];
+                self.stage[at + 1] = 0;
+                at += 2;
+            }
+        }
+        at
+    }
+
+    /// ASCII -> UTF-16LE string descriptor body; returns the total length.
+    fn utf16_string(&mut self, ascii: &[u8]) -> usize {
+        for (i, &c) in ascii.iter().enumerate() {
+            self.stage[2 + 2 * i] = c;
+            self.stage[3 + 2 * i] = 0;
+        }
+        2 + 2 * ascii.len()
+    }
+}

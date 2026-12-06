@@ -1,0 +1,31 @@
+//! osc-adapter-core: the chip-independent part of an OSC USB adapter.
+//!
+//! Grid position (driver-pattern sec 2.6): core-lib row, adapter column.
+//! Depends on the foundation row and on the bus engine of
+//! `osc-bus-controller` only; sans-io, alloc-free, no statics -
+//! multi-instance by construction. The link server turns the requests and
+//! records of `osc-adapter-link` into engine commands and back. The pipe is
+//! the USB device that carries those records, and the LED shows the pipe's
+//! activity.
+//!
+//! The modules depend on each other in one direction. A private leaf
+//! module holds the sizes of the records and of the request buffer, and
+//! the record sink. The pipe uses it and [`traits`] only. The link server
+//! uses it and the engine.
+//!
+//! The provider traits in [`traits`] belong to this crate, their consumer
+//! (driver-pattern sec 5.1). The engine's own provider traits are in
+//! `osc_bus_controller::traits`.
+#![no_std]
+
+#[cfg(test)]
+extern crate std;
+
+pub mod led;
+pub mod link;
+pub mod pipe;
+mod records;
+pub mod traits;
+
+#[cfg(test)]
+pub(crate) mod testutil;

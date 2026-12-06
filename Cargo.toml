@@ -1,0 +1,28 @@
+[package]
+name         = "osc-adapter-core"
+version      = "0.1.0"
+edition      = "2024"
+rust-version = "1.92"
+license      = "MIT OR Apache-2.0"
+description  = "The chip-independent part of an OSC USB adapter: the link server, the USB pipe and the activity LED."
+repository   = "https://github.com/OpenServoCore/osc-adapter-core"
+readme       = "README.md"
+keywords     = ["servo", "usb", "adapter", "embedded", "no-std"]
+categories   = ["embedded", "no-std", "hardware-support"]
+
+[features]
+# Raw-wire instrument surface (the link 0x6x handlers over the engine's
+# wireop and EdgeCapture): bench tools only. Off = the basic profile a C
+# port targets.
+bench = ["osc-bus-controller/bench"]
+
+[dependencies]
+dma-buffers        = "0.1"
+heapless           = { version = "0.9", default-features = false }
+osc-adapter-link   = { git = "https://github.com/OpenServoCore/osc-adapter-link", branch = "main" }
+osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
+osc-protocol       = { version = "0.1", features = ["dma-buffers"] }
+osc-servo-abi      = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
+
+[dev-dependencies]
+osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main", features = ["test-util"] }
