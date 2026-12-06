@@ -1,6 +1,8 @@
 //! osc-adapter-core: the chip-independent part of an OSC USB adapter.
 //!
-//! Grid position (driver-pattern sec 2.6): core-lib row, adapter column.
+//! Grid position ([driver-pattern sec 2.6](
+//! https://github.com/OpenServoCore/osc-servo-drivers/blob/main/docs/driver-pattern.md)):
+//! core-lib row, bus controller column.
 //! Depends on the foundation row and on the bus engine of
 //! `osc-bus-controller` only; sans-io, alloc-free, no statics -
 //! multi-instance by construction. The link server turns the requests and
