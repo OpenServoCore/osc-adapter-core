@@ -118,6 +118,8 @@ pub(super) fn exchange_of(t: &Terminal) -> Exchange {
         EngineOutcome::Sent => Outcome::Sent,
         EngineOutcome::Complete => Outcome::Complete,
         EngineOutcome::Timeout { slot } => Outcome::Timeout { slot },
+        // An engine outcome that no protocol byte names yet.
+        _ => Outcome::Other(u8::MAX),
     };
     x.tick = t.tick;
     x.frames = t.evidence.statuses;
@@ -134,5 +136,6 @@ pub(super) fn invalid_code(r: InvalidReason) -> ErrorCode {
         InvalidReason::BadPayload => ErrorCode::BadPayload,
         InvalidReason::TooLong => ErrorCode::TooLong,
         InvalidReason::BadRate => ErrorCode::BadRate,
+        _ => ErrorCode::Malformed,
     }
 }

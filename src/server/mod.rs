@@ -306,6 +306,7 @@ impl ProtocolServer {
                 self.active = None;
                 return wire::released(out, a.seq, a.kind, tick);
             }
+            _ => return 0,
         })
     }
 
@@ -512,6 +513,7 @@ impl ProtocolServer {
             }
             Err(SubmitError::Busy) => ErrorCode::Busy,
             Err(SubmitError::Invalid(r)) => engine::invalid_code(r),
+            Err(_) => ErrorCode::Malformed,
         };
         error(out, seq, kind, code)
     }

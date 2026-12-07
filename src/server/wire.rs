@@ -109,7 +109,7 @@ pub(super) fn handle<P: InstrumentProviders>(
         Err(SubmitError::Invalid(_)) if kind == kind::WIRE_BAUD => ErrorCode::BadRate,
         Err(SubmitError::Invalid(InvalidReason::TooLong)) => ErrorCode::TooLong,
         Err(SubmitError::Invalid(InvalidReason::BadRate)) => ErrorCode::BadRate,
-        Err(SubmitError::Invalid(_)) => ErrorCode::Malformed,
+        Err(_) => ErrorCode::Malformed,
     };
     built(response::error(out, seq, kind, code))
 }
