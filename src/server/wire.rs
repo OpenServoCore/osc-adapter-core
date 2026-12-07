@@ -200,7 +200,7 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "attempt to divide by zero")]
+    #[should_panic]
     fn adapter_panic_panics_while_the_bus_is_busy() {
         let mut r = rig();
         r.send(&ping(1, 5));

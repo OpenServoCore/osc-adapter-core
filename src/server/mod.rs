@@ -1239,6 +1239,31 @@ mod tests {
         assert!(matches!(r.take()[..], [Resp::Done { seq: 4, .. }]));
     }
 
+    /// Adapter-protocol sec 3.4: a bus mode the adapter does not have is a
+    /// body check, ahead of BUSY, and a rate is a content check, behind it.
+    #[test]
+    fn set_bus_answers_unsupported_ahead_of_busy_and_bad_rate_behind_it() {
+        let mut r = rig();
+        r.send(&ping(1, 5));
+        r.send(&req(SET_BUS, 2, &[2, 0x40, 0x42, 0x0F, 0]));
+        r.send(&req(SET_BUS, 3, &[MODE_OSC, 0x2F, 0x27, 0x0F, 0]));
+        assert_eq!(
+            r.take(),
+            [
+                Resp::Error {
+                    seq: 2,
+                    kind: SET_BUS,
+                    code: ErrorCode::Unsupported
+                },
+                Resp::Error {
+                    seq: 3,
+                    kind: SET_BUS,
+                    code: ErrorCode::Busy
+                },
+            ]
+        );
+    }
+
     #[test]
     fn unknown_kind_wins_over_busy() {
         let mut r = rig();
