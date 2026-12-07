@@ -22,6 +22,7 @@ use osc_bus_controller::engine::{
     BusController, Event, MAX_TB_PAYLOAD, Span, StagedCommand, SubmitError,
 };
 use osc_bus_controller::traits::{Deadline, FrameStore};
+use osc_protocol::wire::Opcode;
 // With the instrument requests the server needs the engine's instrument
 // providers.
 #[cfg(feature = "instrument")]
@@ -81,6 +82,26 @@ pub struct Rails {
 struct Active {
     seq: u16,
     kind: u8,
+    /// A group read: a FRAME's slot is its list position, as the engine
+    /// numbers it. Every other request numbers the FRAMEs it sends.
+    chain: bool,
+    /// The slot of the next FRAME, outside a chain.
+    next_slot: u8,
+    /// Replies the engine counted whose FRAME was not sent: the ring
+    /// overran the payload before its copy.
+    lost: u16,
+}
+
+impl Active {
+    fn new(seq: u16, kind: u8, chain: bool) -> Self {
+        Self {
+            seq,
+            kind,
+            chain,
+            next_slot: 0,
+            lost: 0,
+        }
+    }
 }
 
 /// Adapter-level state the server owns: the chip requests not yet taken
@@ -293,7 +314,7 @@ impl ProtocolServer {
     /// length. Sets `idle` when no event waits. An event no request owns
     /// builds nothing (adapter-protocol sec 3), and neither does a reply
     /// whose payload the receive ring overran before the copy: the exchange
-    /// result counts it in `laps`.
+    /// result counts it in `laps` and not in `frames`.
     fn pump_one<P: ServerProviders>(
         &mut self,
         bus: &mut BusController<P>,
@@ -315,12 +336,11 @@ impl ProtocolServer {
                 payload,
             } => {
                 let n = payload.len();
-                let Ok(room) = response::osc_frame_room(out, n) else {
+                let copied = response::osc_frame_room(out, n)
+                    .is_ok_and(|room| payload.copy_to(room).is_ok());
+                let Some(slot) = self.frame_slot(copied, slot) else {
                     return 0;
                 };
-                if payload.copy_to(room).is_err() {
-                    return 0;
-                }
                 response::osc_frame_seal(out, a.seq, slot, id.as_byte(), inst.as_byte(), n)
             }
             Event::TbFrame {
@@ -338,12 +358,11 @@ impl ProtocolServer {
                     flags,
                 };
                 let n = data.len();
-                let Ok(room) = response::tb_frame_room(out, n) else {
+                let copied =
+                    response::tb_frame_room(out, n).is_ok_and(|room| data.copy_to(room).is_ok());
+                let Some(slot) = self.frame_slot(copied, slot) else {
                     return 0;
                 };
-                if data.copy_to(room).is_err() {
-                    return 0;
-                }
                 response::tb_frame_seal(out, a.seq, slot, head, n)
             }
             Event::Done(t) => {
@@ -356,7 +375,7 @@ impl ProtocolServer {
                         response::done(out, a.seq, a.kind, &state)
                     }
                     kind::OSC_DEADLINE => response::done(out, a.seq, a.kind, &()),
-                    _ => response::done(out, a.seq, a.kind, &engine::exchange_of(&t)),
+                    _ => response::done(out, a.seq, a.kind, &engine::exchange_of(&t, &a)),
                 }
             }
             Event::WireDone { tick } => {
@@ -365,6 +384,22 @@ impl ProtocolServer {
             }
             _ => return 0,
         })
+    }
+
+    /// Counts a reply of the active request, `copied` false for one whose
+    /// FRAME is not sent, and returns the slot a sent FRAME carries.
+    fn frame_slot(&mut self, copied: bool, engine_slot: u8) -> Option<u8> {
+        let a = self.active.as_mut()?;
+        if !copied {
+            a.lost = a.lost.saturating_add(1);
+            None
+        } else if a.chain {
+            Some(engine_slot)
+        } else {
+            let slot = a.next_slot;
+            a.next_slot = slot.wrapping_add(1);
+            Some(slot)
+        }
     }
 
     /// Serves the request at the front of `bytes` if it is whole. Returns
@@ -549,7 +584,7 @@ impl ProtocolServer {
             Order::Wire(op) => {
                 let record = wire::handle(op, kind, seq, bus, out);
                 if record == 0 {
-                    self.active = Some(Active { seq, kind });
+                    self.active = Some(Active::new(seq, kind, false));
                 }
                 record
             }
@@ -566,9 +601,10 @@ impl ProtocolServer {
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> usize {
+        let chain = matches!(req, StagedCommand::Exchange { inst, .. } if inst.opcode() == Some(Opcode::Gread));
         let code = match bus.submit(req) {
             Ok(()) => {
-                self.active = Some(Active { seq, kind });
+                self.active = Some(Active::new(seq, kind, chain));
                 return 0;
             }
             Err(SubmitError::Busy) => ErrorCode::Busy,
@@ -831,7 +867,8 @@ mod tests {
     }
 
     /// The ring laps between the engine's walk and the server's copy of the
-    /// payload: no FRAME is queued, and the exchange result counts the lap.
+    /// payload: no FRAME is queued, and the exchange result counts the lap
+    /// and no frame.
     #[test]
     fn a_reply_the_ring_overran_before_its_copy_queues_no_frame() {
         let mut r = rig();
@@ -847,7 +884,95 @@ mod tests {
         };
         assert_eq!((*seq, *kind), (0x1234, OSC_EXCHANGE));
         let x = Exchange::parse(result).expect("exchange result");
-        assert_eq!((x.outcome, x.frames, x.laps), (Outcome::Complete, 1, 1));
+        assert_eq!((x.outcome, x.frames, x.laps), (Outcome::Complete, 0, 1));
+    }
+
+    /// The slots of the FRAMEs in `got`, and the exchange result its DONE
+    /// ends with.
+    fn slots_and_result(got: &[Resp]) -> (Vec<u8>, Exchange) {
+        let slots = got
+            .iter()
+            .filter_map(|x| match x {
+                Resp::Frame { slot, .. } => Some(*slot),
+                _ => None,
+            })
+            .collect();
+        let Some(Resp::Done { result, .. }) = got.last() else {
+            panic!("ends with a DONE: {got:?}");
+        };
+        (slots, Exchange::parse(result).expect("exchange result"))
+    }
+
+    /// A burst frame the ring overran before its copy: the FRAMEs sent are
+    /// numbered with no gap, and `frames` counts them (adapter-protocol
+    /// sec 7.2).
+    #[test]
+    fn a_stream_frame_lost_at_its_copy_leaves_no_slot_gap() {
+        let mut r = rig();
+        r.send(&stream_arm(9, 100_000));
+        r.bus.on_tx_complete();
+        r.ring.frame(&sealed_status(5, ResultCode::Ok, &[]));
+        r.pump();
+        r.ring
+            .frame(&sealed_status(5, ResultCode::Stream, &[0, 0, 1, 0, 8, 8]));
+        r.ring.lap_after_reads(1);
+        r.pump();
+        r.ring
+            .frame(&sealed_status(5, ResultCode::Stream, &[1, 1, 1, 0, 9, 9]));
+        r.pump();
+        let (slots, x) = slots_and_result(&r.take());
+        assert_eq!(slots, [0, 1]);
+        assert_eq!((x.outcome, x.frames), (Outcome::Complete, 2));
+        assert_ne!(x.laps, 0, "the loss shows in laps");
+    }
+
+    /// A burst that ends at its window after a frame lost at its copy: the
+    /// missing slot follows the FRAMEs sent.
+    #[test]
+    fn a_stream_timeout_after_a_lost_frame_names_the_next_slot() {
+        let mut r = rig();
+        r.send(&stream_arm(9, 100_000));
+        r.bus.on_tx_complete();
+        r.ring.frame(&sealed_status(5, ResultCode::Ok, &[]));
+        r.pump();
+        r.ring
+            .frame(&sealed_status(5, ResultCode::Stream, &[0, 0, 1, 0, 8, 8]));
+        r.ring.lap_after_reads(1);
+        r.pump();
+        r.clock.advance(100_000);
+        r.pump();
+        let (slots, x) = slots_and_result(&r.take());
+        assert_eq!(slots, [0]);
+        assert_eq!((x.outcome, x.frames), (Outcome::Timeout { slot: 1 }, 1));
+    }
+
+    /// A chain reply the ring overran before its copy: the other replies
+    /// keep their list positions.
+    #[test]
+    fn a_chain_reply_lost_at_its_copy_keeps_the_list_positions() {
+        let mut r = rig();
+        let ids = [Id::new(5), Id::new(6), Id::new(7)];
+        let mut p = [0u8; 16];
+        let n = osc_protocol::build::gread_uniform(&mut p, 0x0084, 4, &ids).unwrap();
+        let mut body = vec![
+            Id::BROADCAST.as_byte(),
+            Inst::instruction(Opcode::Gread, 0).as_byte(),
+        ];
+        body.extend_from_slice(&p[..n]);
+        r.send(&req(OSC_EXCHANGE, 3, &body));
+        r.bus.on_tx_complete();
+        for (k, id) in ids.iter().enumerate() {
+            r.ring
+                .frame(&sealed_status(id.as_byte(), ResultCode::Ok, &[0; 4]));
+            if k == 1 {
+                r.ring.lap_after_reads(1);
+            }
+            r.pump();
+        }
+        let (slots, x) = slots_and_result(&r.take());
+        assert_eq!(slots, [0, 2]);
+        assert_eq!((x.outcome, x.frames), (Outcome::Complete, 2));
+        assert_ne!(x.laps, 0, "the loss shows in laps");
     }
 
     #[test]

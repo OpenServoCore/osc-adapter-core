@@ -15,7 +15,7 @@ use osc_bus_controller::traits::Deadline;
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
 
-use super::wire;
+use super::{Active, wire};
 
 /// A request as the server acts on it. It holds no borrow of the frame
 /// store: a payload is named by where it is there.
@@ -113,18 +113,21 @@ pub(super) fn bus_baud(mode: BusMode, bps: u32) -> Result<StagedCommand, ErrorCo
     }
 }
 
-/// The exchange result (adapter-protocol sec 7) a terminal reports.
-pub(super) fn exchange_of(t: &Terminal) -> Exchange {
+/// The exchange result (adapter-protocol sec 7) a terminal of the request
+/// `a` reports: `frames` counts the FRAMEs sent, and outside a chain the
+/// missing reply's slot follows them.
+pub(super) fn exchange_of(t: &Terminal, a: &Active) -> Exchange {
     let mut x = Exchange::default();
     x.outcome = match t.outcome {
         EngineOutcome::Sent => Outcome::Sent,
         EngineOutcome::Complete => Outcome::Complete,
-        EngineOutcome::Timeout { slot } => Outcome::Timeout { slot },
+        EngineOutcome::Timeout { slot } if a.chain => Outcome::Timeout { slot },
+        EngineOutcome::Timeout { .. } => Outcome::Timeout { slot: a.next_slot },
         // An engine outcome that no protocol byte names yet.
         _ => Outcome::Other(u8::MAX),
     };
     x.tick = t.tick;
-    x.frames = t.evidence.statuses;
+    x.frames = t.evidence.statuses.saturating_sub(a.lost);
     x.garble = t.evidence.garble;
     x.trailing = t.evidence.garble_after_last_frame;
     x.laps = t.evidence.laps;
