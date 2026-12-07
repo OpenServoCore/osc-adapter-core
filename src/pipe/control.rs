@@ -43,6 +43,9 @@ const DEVICE_DESC: [u8; 18] = [
     1,                      // one configuration
 ];
 
+/// Where DEVICE_DESC holds iSerialNumber.
+const I_SERIAL_NUMBER: usize = 16;
+
 #[rustfmt::skip]
 const QUALIFIER_DESC: [u8; 10] = [
     10, DESC_QUALIFIER,
@@ -135,11 +138,12 @@ pub struct Identity<'a> {
     pub product: &'static str,
     /// The serial number, at most [`SERIAL_MAX`] bytes, such as the chip's
     /// unique ID. The serial number string is its bytes in lowercase hex,
-    /// two digits each, in order.
+    /// two digits each, in order. An empty one gives the device no serial
+    /// number string.
     pub serial: &'a [u8],
     /// The largest current the board draws from the bus, in mA, at most
-    /// 500.
-    /// It counts what the board feeds its target, such as a powered rail.
+    /// 500. It counts what the board feeds its target, such as a powered
+    /// rail. The descriptor rounds it up to units of 2 mA.
     pub max_power_ma: u16,
 }
 
@@ -191,7 +195,7 @@ impl Control {
             stage: [0; 256],
             serial,
             product: identity.product,
-            max_power: (identity.max_power_ma / 2) as u8,
+            max_power: identity.max_power_ma.div_ceil(2) as u8,
         }
     }
 
@@ -208,6 +212,9 @@ impl Control {
         match kind {
             DESC_DEVICE => {
                 self.stage[..18].copy_from_slice(&DEVICE_DESC);
+                if self.serial.is_empty() {
+                    self.stage[I_SERIAL_NUMBER] = 0;
+                }
                 Some(18)
             }
             DESC_CONFIG => Some(config_desc(&mut self.stage, mps, self.max_power)),
@@ -230,7 +237,7 @@ impl Control {
                     }
                     1 => self.utf16_string(STR_MANUFACTURER),
                     2 => self.utf16_string(self.product),
-                    3 => self.serial_string(),
+                    3 if !self.serial.is_empty() => self.serial_string(),
                     4 => self.utf16_string(INTERFACE_STRING),
                     _ => return None,
                 };

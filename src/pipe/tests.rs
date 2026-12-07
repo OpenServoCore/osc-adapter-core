@@ -397,6 +397,35 @@ fn a_product_string_past_one_descriptor_is_refused() {
 }
 
 #[test]
+fn the_power_draw_rounds_up_to_whole_units_of_2_ma() {
+    let ep = FakeEndpoints::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &UID,
+        max_power_ma: 101,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    let config = control_read(&mut p, &ep, get_descriptor(2, 0, 255));
+    assert_eq!(config[8], 51, "bMaxPower");
+}
+
+#[test]
+fn an_empty_serial_number_announces_no_serial_string() {
+    let ep = FakeEndpoints::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &[],
+        max_power_ma: 100,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    let dev = control_read(&mut p, &ep, get_descriptor(1, 0, 18));
+    assert_eq!(dev[16], 0, "iSerialNumber");
+    assert!(step(&mut p, &ep, get_descriptor(3, 3, 255)).contains(&EpOp::Ep0Stall));
+}
+
+#[test]
 fn a_full_speed_only_controller_stalls_the_qualifier() {
     let ep = FakeEndpoints::<false>::new(false);
     let identity = Identity {
@@ -539,6 +568,14 @@ fn open_session_stalls_before_the_device_is_configured() {
     assert!(p.take_new_session());
     let ops = step(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
     assert!(ops.contains(&EpOp::Ep0Stall));
+    assert!(!p.take_new_session());
+}
+
+#[test]
+fn open_session_stalls_for_a_windex_other_than_0() {
+    let (mut p, ep) = enumerated(true);
+    let ops = step(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 1, 0));
+    assert!(ops.contains(&EpOp::Ep0Stall), "adapter-protocol sec 11.3");
     assert!(!p.take_new_session());
 }
 
