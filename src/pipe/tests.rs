@@ -2067,7 +2067,7 @@ fn the_iap_done_and_its_zlp_leave_before_the_reset() {
         assert_eq!(take_out(&mut p, &ep), None, "the request taken whole");
         assert_eq!(
             r.server.take_adapter_request(),
-            Some(AdapterRequest::EnterBootloader)
+            Some(AdapterRequest::EnterLoader)
         );
 
         ep.clear();

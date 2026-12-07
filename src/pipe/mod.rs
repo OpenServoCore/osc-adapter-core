@@ -35,7 +35,7 @@ use in_queue::{InQueue, owes_zlp};
 use out_buffer::OutBuffer;
 
 /// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
-/// that stops reading after it asked for the bootloader forfeits its DONE.
+/// that stops reading after it asked for the loader forfeits its DONE.
 /// It is the longest bounded stall of the main loop, and the watchdog period
 /// derives from it.
 pub const FLUSH_BOUND_US: u32 = 100_000;
