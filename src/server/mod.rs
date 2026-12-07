@@ -98,9 +98,11 @@ struct AdapterState {
 }
 
 pub struct ProtocolServer {
-    /// A framing breach (adapter-protocol sec 3) left the stream without a
-    /// resync point: every pipe byte is ignored until the next session.
-    breached: bool,
+    /// A framing breach (adapter-protocol sec 3.5) or an accepted
+    /// ADAPTER_IAP, whose DONE is the last record (adapter-protocol
+    /// sec 5.3), ended the stream: every pipe byte is ignored until the next
+    /// session.
+    ended: bool,
     features: u16,
     /// The bus mode (adapter-protocol sec 6), osc until a SET_BUS moves it.
     mode: BusMode,
@@ -122,7 +124,7 @@ impl ProtocolServer {
             0
         };
         Self {
-            breached: false,
+            ended: false,
             features: features & (Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT)
                 | instrument,
             mode: BusMode::Osc,
@@ -175,7 +177,7 @@ impl ProtocolServer {
     /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
     /// state are the bus's, not the session's, and persist.
     pub fn reset_session<P: ServerProviders>(&mut self, bus: &mut BusController<P>) {
-        self.breached = false;
+        self.ended = false;
         self.active = None;
         self.mode = BusMode::Osc;
         bus.cancel();
@@ -189,8 +191,8 @@ impl ProtocolServer {
     /// (adapter-protocol sec 3). The server stops short at a request the
     /// sink has no slot for, or at the start of a request whose rest has not
     /// arrived. The caller offers the bytes left again, with the rest of the
-    /// request behind them. After a framing breach every byte is taken and
-    /// ignored.
+    /// request behind them. After a framing breach or an accepted
+    /// ADAPTER_IAP every byte is taken and ignored.
     ///
     /// A bus request's frame is sent from the request's own bytes, with its
     /// CRC in the two bytes behind the request when nothing follows it in
@@ -202,7 +204,7 @@ impl ProtocolServer {
         sink: &mut impl RecordSink,
     ) -> usize {
         let mut at = bytes.start;
-        while at < bytes.end && !self.breached {
+        while at < bytes.end && !self.ended {
             let mut n = 0;
             if !sink.record(|out| {
                 let (taken, record) = self.take(at..bytes.end, bus, out);
@@ -216,7 +218,7 @@ impl ProtocolServer {
             }
             at += n;
         }
-        if self.breached {
+        if self.ended {
             bytes.len()
         } else {
             at - bytes.start
@@ -365,7 +367,7 @@ impl ProtocolServer {
     /// Answers a framing breach and ignores the stream until the next
     /// session.
     fn breach(&mut self, out: &mut [u8]) -> usize {
-        self.breached = true;
+        self.ended = true;
         built(response::framing(out))
     }
 }
@@ -466,6 +468,7 @@ impl ProtocolServer {
             }
             Order::AdapterIap => {
                 self.adapter.enter_loader = true;
+                self.ended = true;
                 built(response::done(out, seq, kind, &()))
             }
             Order::SetBus { mode, bps } => {
@@ -1301,26 +1304,34 @@ mod tests {
     }
 
     #[test]
-    fn a_rails_request_behind_adapter_iap_gives_both_rails_first() {
+    fn nothing_behind_an_accepted_adapter_iap_is_served() {
         let mut r = rig();
         let mut bytes = req(ADAPTER_IAP, 1, &[]);
         bytes.extend(req(RAILS, 2, &[0b00, 0b01]));
+        bytes.extend(ping(3, 5));
+        bytes.extend(req(GET_INFO, 4, &[]));
         r.send(&bytes);
-        let got = r.take();
-        assert_eq!(got.len(), 2, "both answered DONE: {got:?}");
+        assert_eq!(
+            r.take(),
+            [Resp::Done {
+                seq: 1,
+                kind: ADAPTER_IAP,
+                result: vec![]
+            }],
+            "the DONE of ADAPTER_IAP is the last record (adapter-protocol sec 5.3)"
+        );
+        assert!(r.wire.log().is_empty(), "nothing reached the wire");
         assert_eq!(
             r.server.take_adapter_request(),
-            Some(AdapterRequest::SetRails {
-                v3v3: false,
-                v5: true
-            })
+            Some(AdapterRequest::EnterBootloader)
         );
-        assert_eq!(
-            r.server.take_adapter_request(),
-            Some(AdapterRequest::EnterBootloader),
-            "the DONE of ADAPTER_IAP was sent, so the loader request survives"
-        );
-        assert_eq!(r.server.take_adapter_request(), None, "drained");
+        assert_eq!(r.server.take_adapter_request(), None, "no rails behind it");
+
+        r.send(&req(GET_INFO, 5, &[]));
+        assert!(r.take().is_empty(), "later deliveries are ignored too");
+        r.reset_session();
+        r.send(&req(GET_INFO, 6, &[]));
+        assert!(matches!(r.take()[..], [Resp::Done { seq: 6, .. }]));
     }
 
     #[test]

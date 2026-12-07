@@ -5,7 +5,7 @@
 The first release.
 
 - The protocol server, which parses request records from the USB pipe, drives the bus engine of `osc-bus-controller` and writes the response records, with sessions, the osc and tinyboot bus modes and the adapter requests (INFO, rails, the hand-off to the IAP loader).
-- The protocol server keeps each adapter request it answers until the chip takes it. When RAILS and ADAPTER_IAP come in one delivery, the chip applies the rails and then enters the loader.
+- The protocol server keeps each adapter request it answers until the chip takes it. The DONE of an accepted ADAPTER_IAP is the last record of the session: the server ignores the bytes behind it, as after a framing breach.
 - The USB pipe over an `Endpoints` interface. It is a high-speed vendor device with MS OS 2.0 descriptors, and it keeps the sessions and the IN queue. The protocol server builds each response record in a slot of the queue. A request is taken only once the queue has a slot for its answer, so a packet of many requests is answered in full. The endpoint sends each IN packet straight from the queue's storage, and it writes each OUT packet into a request buffer where the protocol server parses the requests. The pipe writes no packet over a frame still on the wire.
 - CLEAR_FEATURE(ENDPOINT_HALT) on a bulk endpoint puts its data toggle back to DATA0 in the endpoint's register as well as in the pipe.
 - SET_CONFIGURATION(0) closes the bulk pair and ends the session, as a bus reset does. A later SET_CONFIGURATION(1) opens the pair on DATA0.
