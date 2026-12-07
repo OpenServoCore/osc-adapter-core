@@ -170,7 +170,8 @@ pub(super) struct Control {
     pub(super) tog: bool,
     /// The data stage of the request in progress.
     pub(super) stage: [u8; 256],
-    serial: heapless::Vec<u8, SERIAL_MAX>,
+    serial: [u8; SERIAL_MAX],
+    serial_len: usize,
     product: &'static str,
     /// bMaxPower, in units of 2 mA.
     max_power: u8,
@@ -182,9 +183,11 @@ impl Control {
             identity.max_power_ma <= 500,
             "USB 2.0 caps bMaxPower at 500 mA"
         );
-        let Ok(serial) = heapless::Vec::from_slice(identity.serial) else {
+        let mut serial = [0; SERIAL_MAX];
+        let Some(head) = serial.get_mut(..identity.serial.len()) else {
             panic!("a serial number past SERIAL_MAX");
         };
+        head.copy_from_slice(identity.serial);
         assert!(
             identity.product.encode_utf16().count() <= STRING_UNITS_MAX,
             "a product string past one string descriptor"
@@ -194,6 +197,7 @@ impl Control {
             tog: true,
             stage: [0; 256],
             serial,
+            serial_len: identity.serial.len(),
             product: identity.product,
             max_power: identity.max_power_ma.div_ceil(2) as u8,
         }
@@ -212,7 +216,7 @@ impl Control {
         match kind {
             DESC_DEVICE => {
                 self.stage[..18].copy_from_slice(&DEVICE_DESC);
-                if self.serial.is_empty() {
+                if self.serial_len == 0 {
                     self.stage[I_SERIAL_NUMBER] = 0;
                 }
                 Some(18)
@@ -237,7 +241,7 @@ impl Control {
                     }
                     1 => self.utf16_string(STR_MANUFACTURER),
                     2 => self.utf16_string(self.product),
-                    3 if !self.serial.is_empty() => self.serial_string(),
+                    3 if self.serial_len > 0 => self.serial_string(),
                     4 => self.utf16_string(INTERFACE_STRING),
                     _ => return None,
                 };
@@ -254,7 +258,7 @@ impl Control {
     fn serial_string(&mut self) -> usize {
         let digits = b"0123456789abcdef";
         let mut at = 2;
-        for &b in &self.serial {
+        for &b in self.serial.get(..self.serial_len).unwrap_or_default() {
             for nibble in [b >> 4, b & 0xF] {
                 self.stage[at] = digits[nibble as usize];
                 self.stage[at + 1] = 0;
