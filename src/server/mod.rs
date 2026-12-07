@@ -54,9 +54,12 @@ fn built(record: Result<usize, EncodeError>) -> usize {
 /// everything the chip must. The server queues it (answering on the pipe);
 /// the chip drains via [`ProtocolServer::take_adapter_request`] and acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
 pub enum AdapterRequest {
-    /// Flush the pipe, disarm the resident bootloader's arm flag, reset.
-    EnterBootloader,
+    /// Hand the adapter to its own update loader (ADAPTER_IAP): flush the
+    /// pipe, so the request's DONE reaches the client, then enter the
+    /// chip's loader, which does not return.
+    EnterLoader,
     /// Drive the DUT power rails to this absolute state. A rail the board
     /// lacks ([`Rails::present`]) is always false.
     SetRails { v3v3: bool, v5: bool },
@@ -174,7 +177,7 @@ impl ProtocolServer {
                 v5: a.rails & 2 != 0,
             })
         } else if core::mem::take(&mut a.enter_loader) {
-            Some(AdapterRequest::EnterBootloader)
+            Some(AdapterRequest::EnterLoader)
         } else {
             None
         }
@@ -1599,7 +1602,7 @@ mod tests {
         );
         assert_eq!(
             r.server.take_adapter_request(),
-            Some(AdapterRequest::EnterBootloader)
+            Some(AdapterRequest::EnterLoader)
         );
         assert_eq!(r.server.take_adapter_request(), None, "drained");
         assert!(r.wire.log().is_empty(), "nothing reaches the bus");
@@ -1625,7 +1628,7 @@ mod tests {
         assert!(r.wire.log().is_empty(), "nothing reached the wire");
         assert_eq!(
             r.server.take_adapter_request(),
-            Some(AdapterRequest::EnterBootloader)
+            Some(AdapterRequest::EnterLoader)
         );
         assert_eq!(r.server.take_adapter_request(), None, "no rails behind it");
 
@@ -1653,7 +1656,7 @@ mod tests {
         );
         assert_eq!(
             r.server.take_adapter_request(),
-            Some(AdapterRequest::EnterBootloader)
+            Some(AdapterRequest::EnterLoader)
         );
         assert_eq!(r.server.take_adapter_request(), None, "drained");
     }
