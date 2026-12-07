@@ -134,7 +134,7 @@ pub(super) fn invalid_code(r: InvalidReason) -> ErrorCode {
         InvalidReason::BadId => ErrorCode::BadId,
         InvalidReason::BadInst => ErrorCode::BadInst,
         InvalidReason::BadPayload => ErrorCode::BadPayload,
-        InvalidReason::TooLong => ErrorCode::TooLong,
+        InvalidReason::TooLong | InvalidReason::BadSpan => ErrorCode::TooLong,
         InvalidReason::BadRate => ErrorCode::BadRate,
         _ => ErrorCode::Malformed,
     }

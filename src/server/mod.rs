@@ -885,6 +885,31 @@ mod tests {
     }
 
     #[test]
+    fn a_span_with_no_room_for_its_frame_answers_too_long() {
+        let mut r = rig();
+        let req = osc_bus_controller::engine::Request::Exchange {
+            id: Id::new(5),
+            inst: Inst::instruction(Opcode::Ping, 0),
+            payload: osc_bus_controller::engine::Span {
+                at: REQUEST_BUFFER_LEN - 1,
+                len: 0,
+            },
+            stream_window_us: None,
+        };
+        let mut out = [0; MAX_RESPONSE];
+        let n = r.server.submit(7, OSC_EXCHANGE, req, &mut r.bus, &mut out);
+        assert_eq!(
+            Resp::parse(&out[..n]),
+            Resp::Error {
+                seq: 7,
+                kind: OSC_EXCHANGE,
+                code: ErrorCode::TooLong
+            }
+        );
+        assert!(r.wire.log().is_empty(), "nothing reached the wire");
+    }
+
+    #[test]
     fn stream_window_past_the_tick_horizon_is_malformed() {
         let max = u32::MAX / 2 / <FakeDeadline>::TICKS_PER_US;
         let mut r = rig();
