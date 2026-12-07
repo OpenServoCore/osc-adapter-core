@@ -121,12 +121,17 @@ pub(super) fn ms_os_desc(dst: &mut [u8]) -> usize {
 
 const STR_MANUFACTURER: &str = "OpenServoCore";
 
+/// The most UTF-16 code units of a string descriptor, whose bLength is one
+/// byte.
+const STRING_UNITS_MAX: usize = (u8::MAX as usize - 2) / 2;
+
 /// The longest serial number [`Identity`] takes, in bytes.
 pub const SERIAL_MAX: usize = 16;
 
 /// What the device descriptors say about the board the pipe runs on.
 pub struct Identity<'a> {
-    /// The product string.
+    /// The product string, at most 126 UTF-16 code units: one string
+    /// descriptor.
     pub product: &'static str,
     /// The serial number, at most [`SERIAL_MAX`] bytes, such as the chip's
     /// unique ID. The serial number string is its bytes in lowercase hex,
@@ -176,6 +181,10 @@ impl Control {
         let Ok(serial) = heapless::Vec::from_slice(identity.serial) else {
             panic!("a serial number past SERIAL_MAX");
         };
+        assert!(
+            identity.product.encode_utf16().count() <= STRING_UNITS_MAX,
+            "a product string past one string descriptor"
+        );
         Self {
             state: Ep0::Idle,
             tog: true,
@@ -219,10 +228,10 @@ impl Control {
                         self.stage[2..4].copy_from_slice(&[0x09, 0x04]); // en-US
                         4
                     }
-                    1 => self.utf16_string(STR_MANUFACTURER.as_bytes()),
-                    2 => self.utf16_string(self.product.as_bytes()),
+                    1 => self.utf16_string(STR_MANUFACTURER),
+                    2 => self.utf16_string(self.product),
                     3 => self.serial_string(),
-                    4 => self.utf16_string(INTERFACE_STRING.as_bytes()),
+                    4 => self.utf16_string(INTERFACE_STRING),
                     _ => return None,
                 };
                 self.stage[0] = n as u8;
@@ -248,12 +257,15 @@ impl Control {
         at
     }
 
-    /// ASCII -> UTF-16LE string descriptor body; returns the total length.
-    fn utf16_string(&mut self, ascii: &[u8]) -> usize {
-        for (i, &c) in ascii.iter().enumerate() {
-            self.stage[2 + 2 * i] = c;
-            self.stage[3 + 2 * i] = 0;
+    /// `s` in UTF-16LE as a string descriptor body; returns the total
+    /// length.
+    fn utf16_string(&mut self, s: &str) -> usize {
+        let mut n = 2;
+        let (units, _) = self.stage[2..].as_chunks_mut::<2>();
+        for (unit, at) in s.encode_utf16().zip(units) {
+            *at = unit.to_le_bytes();
+            n += 2;
         }
-        2 + 2 * ascii.len()
+        n
     }
 }
