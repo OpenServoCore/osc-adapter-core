@@ -9,7 +9,7 @@ use osc_adapter_protocol::response;
 use osc_adapter_protocol::result::{EdgeLists, Released};
 
 use osc_bus_controller::engine::{BusController, InvalidReason, Span, SubmitError};
-use osc_bus_controller::traits::{EdgeCapture, Providers};
+use osc_bus_controller::traits::{EdgeCapture, InstrumentProviders};
 
 use super::{DRAIN_MAX, built};
 
@@ -52,7 +52,7 @@ pub(super) fn op(r: &Request<'_>, tail: Span) -> Result<Op, ErrorCode> {
 /// Serve one instrument request: returns the length of the answer built in
 /// `out`, 0 when it started a wire op, whose DONE the server owes at
 /// `WireDone`.
-pub(super) fn handle<P: Providers>(
+pub(super) fn handle<P: InstrumentProviders>(
     op: Op,
     kind: u8,
     seq: u16,
@@ -62,20 +62,21 @@ pub(super) fn handle<P: Providers>(
     let res = match op {
         Op::Drain(max) => {
             let max = (max as usize).min(DRAIN_MAX);
-            let mut falls = heapless::Vec::<u16, DRAIN_MAX>::new();
-            let mut rises = heapless::Vec::<u16, DRAIN_MAX>::new();
+            let mut falls = [0u16; DRAIN_MAX];
+            let mut rises = [0u16; DRAIN_MAX];
+            let mut capture = bus.edges();
             // Rises snapshot FIRST: an edge pair landing between the two
             // ring reads then tears as fall-now/rise-later, and the client
             // defers the surplus falls until their rises drain (the wire
             // idles high, falls lead). Falls-first would tear the other
             // way - a rise shipped a batch ahead of its fall.
-            bus.edges().drain_rises(&mut rises, max);
-            bus.edges().drain_falls(&mut falls, max);
+            let nr = capture.drain_rises(&mut rises[..max]);
+            let nf = capture.drain_falls(&mut falls[..max]);
             let mut edges = EdgeLists::default();
-            edges.overflow = bus.edges().overflow();
+            edges.overflow = capture.overflow();
             edges.now = bus.now();
-            edges.falls = &falls;
-            edges.rises = &rises;
+            edges.falls = &falls[..nf];
+            edges.rises = &rises[..nr];
             return built(response::done(out, seq, kind, &edges));
         }
         Op::Reset => {

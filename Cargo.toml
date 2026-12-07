@@ -14,7 +14,7 @@ categories   = ["embedded", "no-std", "hardware-support"]
 # The instrument requests (adapter-protocol sec 9) over the engine's wireop
 # and EdgeCapture: bench tools only. Off = the basic profile a C port
 # targets.
-instrument = ["osc-adapter-protocol/instrument", "osc-bus-controller/bench"]
+instrument = ["osc-adapter-protocol/instrument", "osc-bus-controller/instrument"]
 
 [dependencies]
 dma-buffers          = "0.1"
