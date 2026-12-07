@@ -80,8 +80,9 @@ impl<E: Endpoints> Pipe<E> {
     ///
     /// # Panics
     ///
-    /// Panics if `identity` asks for more than 500 mA, or its serial number
-    /// is longer than [`SERIAL_MAX`] bytes.
+    /// Panics if `identity` asks for more than 500 mA, its serial number is
+    /// longer than [`SERIAL_MAX`] bytes, or its product string is longer than
+    /// one string descriptor holds (126 UTF-16 code units).
     pub fn new(mut ep: E, identity: &Identity) -> Self {
         const {
             assert!(E::PACKET_ALIGN.is_power_of_two() && IN_ALIGN.is_multiple_of(E::PACKET_ALIGN));

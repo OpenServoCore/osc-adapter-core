@@ -353,6 +353,49 @@ fn a_serial_number_past_serial_max_is_refused() {
     let _ = Pipe::<FakeEndpoints>::new(FakeEndpoints::new(false), &identity);
 }
 
+/// A pipe at full speed for `product`, after the bus reset.
+fn pipe_for(product: &'static str) -> (Pipe<FakeEndpoints>, FakeEndpoints) {
+    let ep = FakeEndpoints::new(false);
+    let identity = Identity {
+        product,
+        serial: &UID,
+        max_power_ma: 100,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    step(&mut p, &ep, UsbEvent::BusReset);
+    (p, ep)
+}
+
+#[test]
+fn the_product_string_is_utf16() {
+    const PRODUCT: &str = "caf\u{e9} \u{1F6E0}";
+    let (mut p, ep) = pipe_for(PRODUCT);
+    let product = control_read(&mut p, &ep, get_descriptor(3, 2, 255));
+    assert_eq!(product[..2], [product.len() as u8, 3]);
+    let units: Vec<u16> = product[2..]
+        .chunks(2)
+        .map(|c| u16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    assert_eq!(units, PRODUCT.encode_utf16().collect::<Vec<_>>());
+}
+
+#[test]
+fn a_product_string_of_one_whole_descriptor_is_taken() {
+    const LONGEST: &str = "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuv";
+    assert_eq!(LONGEST.len(), 126);
+    let (mut p, ep) = pipe_for(LONGEST);
+    let product = control_read(&mut p, &ep, get_descriptor(3, 2, 255));
+    assert_eq!((product.len(), product[0]), (254, 254));
+}
+
+#[test]
+#[should_panic(expected = "a product string past one string descriptor")]
+fn a_product_string_past_one_descriptor_is_refused() {
+    let _ = pipe_for(
+        "abcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvw",
+    );
+}
+
 #[test]
 fn a_full_speed_only_controller_stalls_the_qualifier() {
     let ep = FakeEndpoints::<false>::new(false);
