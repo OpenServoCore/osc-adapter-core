@@ -207,8 +207,10 @@ impl ProtocolServer {
         bus.cancel();
     }
 
-    /// Serves the whole requests at the front of `bytes` and returns how
-    /// many bytes it took. `bytes` are where the pipe's bytes not yet taken
+    /// Serves the whole requests at the front of `bytes`. Returns how many
+    /// bytes it took and the bytes of the frame store the bus still sends
+    /// from, which the pipe must not write over: the pair the closure of
+    /// [`Pipe::receive`] returns. `bytes` are where the pipe's bytes not yet taken
     /// are in the bus's frame store, in the order received, and they are
     /// parsed where they are. A request drives the engine and answers into
     /// `sink`, and it is taken only while `sink` has a slot for its answer
@@ -220,7 +222,7 @@ impl ProtocolServer {
     ///
     /// A bus request's frame is sent from the request's own bytes, with its
     /// CRC in the two bytes behind the request when nothing follows it in
-    /// `bytes`. [`BusController::held`] names the bytes the bus still sends from.
+    /// `bytes`.
     ///
     /// The bus's frame store is the pipe's request buffer, so a port whose
     /// [`FrameStore::LEN`] is not [`REQUEST_BUFFER_LEN`] does not build:
@@ -272,12 +274,13 @@ impl ProtocolServer {
     ///
     /// [`FrameStore::LEN`]: osc_bus_controller::traits::FrameStore::LEN
     /// [`REQUEST_BUFFER_LEN`]: crate::pipe::REQUEST_BUFFER_LEN
+    /// [`Pipe::receive`]: crate::pipe::Pipe::receive
     pub fn on_pipe<P: Providers>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
         sink: &mut impl RecordSink,
-    ) -> usize {
+    ) -> (usize, Option<Range<usize>>) {
         self.serve::<P, Plain>(bytes, bus, sink)
     }
 
@@ -291,7 +294,7 @@ impl ProtocolServer {
         bytes: Range<usize>,
         bus: &mut BusController<P>,
         sink: &mut impl RecordSink,
-    ) -> usize {
+    ) -> (usize, Option<Range<usize>>) {
         self.serve::<P, Instrumented>(bytes, bus, sink)
     }
 
@@ -300,7 +303,7 @@ impl ProtocolServer {
         bytes: Range<usize>,
         bus: &mut BusController<P>,
         sink: &mut impl RecordSink,
-    ) -> usize {
+    ) -> (usize, Option<Range<usize>>) {
         const { assert!(<P::Store as FrameStore>::LEN == REQUEST_BUFFER_LEN) }
         let mut at = bytes.start;
         while at < bytes.end && !self.ended {
@@ -317,11 +320,12 @@ impl ProtocolServer {
             }
             at += n;
         }
-        if self.ended {
+        let taken = if self.ended {
             bytes.len()
         } else {
             at - bytes.start
-        }
+        };
+        (taken, bus.held().map(|h| h.at..h.end()))
     }
 
     /// Drain engine events into records while `sink` has room. Call freely
@@ -751,12 +755,12 @@ mod tests {
             records: Vec::new(),
         };
         r.store.write(0, &packet);
-        let mut taken = on_pipe(&mut r.server, 0..packet.len(), &mut r.bus, &mut sink);
+        let (mut taken, _) = on_pipe(&mut r.server, 0..packet.len(), &mut r.bus, &mut sink);
         assert!(taken < packet.len(), "the queue fills first");
         while taken < packet.len() {
             // The host reads the queue empty, the packet is offered again.
             sink.free = 4096;
-            taken += on_pipe(&mut r.server, taken..packet.len(), &mut r.bus, &mut sink);
+            taken += on_pipe(&mut r.server, taken..packet.len(), &mut r.bus, &mut sink).0;
         }
         assert_eq!(
             sink.refused, 0,
@@ -1313,7 +1317,7 @@ mod tests {
             bytes.extend(req(kind, 2, &[]));
         }
         store.write(0, &bytes);
-        let taken = server.on_pipe(0..bytes.len(), &mut bus, &mut sink);
+        let (taken, _) = server.on_pipe(0..bytes.len(), &mut bus, &mut sink);
         assert_eq!(taken, bytes.len());
         let got: Vec<Resp> = sink.records.iter().map(|r| Resp::parse(r)).collect();
         let Resp::Done { result, .. } = &got[0] else {
@@ -1734,6 +1738,17 @@ mod tests {
         let start = HEADER - 1;
         assert_eq!(r.store.in_flight(), Some(start..request.len() + 2));
         assert_eq!(sent(&r), [frame]);
+    }
+
+    #[test]
+    fn on_pipe_returns_the_bytes_the_bus_still_sends_from() {
+        let mut r = rig();
+        let (request, _) = noreply_write(1, &[7; 20]);
+        r.store.write(0, &request);
+        let (taken, held) = on_pipe(&mut r.server, 0..request.len(), &mut r.bus, &mut r.sink);
+        assert_eq!(taken, request.len());
+        assert_eq!(held, Some(HEADER - 1..request.len() + 2));
+        assert_eq!(held, r.bus.held().map(|h| h.at..h.end()));
     }
 
     #[test]

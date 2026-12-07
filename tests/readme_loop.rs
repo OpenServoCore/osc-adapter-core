@@ -30,10 +30,7 @@ fn serve<E: Endpoints, P: Providers>(endpoints: E, bus: &mut BusController<P>, s
         if pipe.take_new_session() {
             server.reset_session(bus);
         }
-        pipe.receive(|bytes, sink| {
-            let taken = server.on_pipe(bytes, bus, sink);
-            (taken, bus.held().map(|h| h.at..h.end()))
-        });
+        pipe.receive(|bytes, sink| server.on_pipe(bytes, bus, sink));
         if let Some(AdapterRequest::SetRails { v3v3, v5 }) = server.take_adapter_request() {
             let _ = (v3v3, v5);
         }

@@ -205,8 +205,7 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
 /// Offers the requests waiting to the server, as the main loop does.
 fn serve(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
     p.receive(|bytes, sink| {
-        let n = on_pipe(&mut r.server, bytes, &mut r.bus, sink);
-        let held = r.bus.held().map(|h| h.at..h.end());
+        let (n, held) = on_pipe(&mut r.server, bytes, &mut r.bus, sink);
         r.store.report_held(held.clone());
         (n, held)
     })
@@ -735,6 +734,18 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
         Some(false),
         "OUT took DATA1, the toggle after the dropped packet's"
     );
+}
+
+#[test]
+fn a_receive_that_claims_more_than_it_was_offered_takes_what_was_offered() {
+    let (mut p, ep) = enumerated(true);
+    ep.host_out(&request(1, 10), true);
+    p.poll();
+    assert!(p.receive(|bytes, _| (bytes.len() + 100, None)));
+    let next = request(2, 12);
+    ep.host_out(&next, true);
+    p.poll();
+    assert_eq!(take_out(&mut p, &ep), Some(next));
 }
 
 #[test]

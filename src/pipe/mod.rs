@@ -143,8 +143,13 @@ impl<E: Endpoints> Pipe<E> {
 
     /// Hands where the requests received and not yet taken are in the
     /// request buffer, and the IN queue, to `f`. `f` returns how many of the
-    /// bytes it took and the bytes of the request buffer the bus still sends
-    /// from. `f` takes whole requests while the sink has a slot, so bytes it
+    /// bytes it took, at most all of them, and the bytes of the request
+    /// buffer the bus still sends from, as
+    /// [`ProtocolServer::on_pipe`](crate::server::ProtocolServer::on_pipe)
+    /// returns both. The pipe keeps its packets clear of those bytes, and of
+    /// no others, so `f` passes them on as the server reports them.
+    ///
+    /// `f` takes whole requests while the sink has a slot, so bytes it
     /// leaves with a slot free are the start of a request, and the endpoint
     /// accepts the next packet right behind them. Bytes it leaves with the
     /// sink full keep the endpoint parked, and they are offered again, as
@@ -160,7 +165,9 @@ impl<E: Endpoints> Pipe<E> {
         let mut sink = InSink {
             queue: &mut self.queue,
         };
-        let (taken, held) = f(self.out.unparsed(), &mut sink);
+        let unparsed = self.out.unparsed();
+        let (taken, held) = f(unparsed.clone(), &mut sink);
+        let taken = taken.min(unparsed.len());
         self.out.take(taken, held);
         if !self.out.drained() && !self.queue.can_reserve(MAX_RESPONSE) {
             return taken > 0;

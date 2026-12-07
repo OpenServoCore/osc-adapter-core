@@ -49,11 +49,9 @@ fn serve<E: Endpoints, P: Providers>(endpoints: E, bus: &mut BusController<P>, s
         if pipe.take_new_session() {
             server.reset_session(bus);
         }
-        pipe.receive(|bytes, sink| {
-            let taken = server.on_pipe(bytes, bus, sink);
-            // The bytes the bus still sends a frame from, which the pipe must not write over.
-            (taken, bus.held().map(|h| h.at..h.end()))
-        });
+        // The server returns the bytes it took and the bytes the bus still sends a frame
+        // from, which the pipe must not write over.
+        pipe.receive(|bytes, sink| server.on_pipe(bytes, bus, sink));
         if let Some(AdapterRequest::SetRails { v3v3, v5 }) = server.take_adapter_request() {
             // Drive the rail pins to the two levels.
             let _ = (v3v3, v5);
@@ -74,7 +72,7 @@ The main loop of [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter
 
 ## Concepts
 
-**One buffer for requests and frames.** The request buffer the USB OUT endpoint writes into is the same memory as the bus engine's `FrameStore`. The protocol server parses each request where the endpoint wrote it, and the engine sends the bus frame from those bytes. A port binds both providers to that one buffer. `BusController::held` tells the pipe which bytes the engine still sends from, and the pipe writes no packet over them.
+**One buffer for requests and frames.** The request buffer the USB OUT endpoint writes into is the same memory as the bus engine's `FrameStore`. The protocol server parses each request where the endpoint wrote it, and the engine sends the bus frame from those bytes. A port binds both providers to that one buffer. `ProtocolServer::on_pipe` returns the bytes the engine still sends from, the port passes them to the pipe, and the pipe writes no packet over them.
 
 **What the USB controller must do.** The pipe keeps the data toggles and the sessions in software and expects a controller that moves packets by DMA. While the pipe handles an event, the controller answers the host with NAK on that endpoint. The `Endpoints` docs list every requirement. One of them is about packets the controller refuses, and a port to a new controller has to check it on its hardware.
 
