@@ -351,6 +351,7 @@ impl<E: Endpoints> Pipe<E> {
                 self.ctl.state = Ep0::DataIn {
                     pos: 0,
                     len: n.min(length),
+                    zlp: n < length,
                 };
                 self.ctl.tog = true;
                 self.ep0_send_chunk();
@@ -358,14 +359,20 @@ impl<E: Endpoints> Pipe<E> {
         }
     }
 
+    /// Sends the next chunk of the data stage, or the zero-length packet that
+    /// closes it once the data is out.
     fn ep0_send_chunk(&mut self) {
-        let Ep0::DataIn { pos, len } = self.ctl.state else {
+        let Ep0::DataIn { pos, len, zlp } = self.ctl.state else {
             return;
         };
         let n = (len - pos).min(EP0_MPS);
         self.ep
             .ep0_send(&self.ctl.stage[pos..pos + n], self.ctl.tog);
-        self.ctl.state = Ep0::DataIn { pos: pos + n, len };
+        self.ctl.state = Ep0::DataIn {
+            pos: pos + n,
+            len,
+            zlp: zlp && n == EP0_MPS,
+        };
         self.ctl.tog = !self.ctl.tog;
     }
 
@@ -377,7 +384,7 @@ impl<E: Endpoints> Pipe<E> {
     fn on_in_complete(&mut self, ep: u8) {
         match ep {
             0 => match self.ctl.state {
-                Ep0::DataIn { pos, len } if pos < len => self.ep0_send_chunk(),
+                Ep0::DataIn { pos, len, zlp } if pos < len || zlp => self.ep0_send_chunk(),
                 Ep0::DataIn { .. } => {
                     // Data phase done: arm the zero-length status OUT.
                     self.ep.ep0_expect_status();

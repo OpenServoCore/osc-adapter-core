@@ -141,10 +141,13 @@ pub struct Identity<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ep0 {
     Idle,
-    /// Streaming `stage[pos..len]` to the host, 64 B per IN.
+    /// Streaming `stage[pos..len]` to the host, 64 B per IN. `zlp`: a data
+    /// stage shorter than wLength that ends on a full packet ends with a
+    /// zero-length packet (USB 2.0 sec 8.5.3.2).
     DataIn {
         pos: usize,
         len: usize,
+        zlp: bool,
     },
     /// Zero-length OUT closes an IN data phase.
     StatusOut,
