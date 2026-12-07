@@ -194,15 +194,18 @@ impl<E: Endpoints> Pipe<E> {
         self.tx_ready() && (!self.queue.is_empty() || self.zlp_owed)
     }
 
-    /// Arms one IN packet off the queue. Called only when
-    /// [`can_send`](Self::can_send) holds.
-    pub fn send_packet(&mut self) {
-        debug_assert!(self.tx_ready());
+    /// Arms one IN packet off the queue when [`can_send`](Self::can_send)
+    /// holds, and returns whether it did.
+    pub fn send_packet(&mut self) -> bool {
+        if !self.can_send() {
+            return false;
+        }
         let mps = self.mps();
         let packet = self.queue.take(mps);
         self.ep.in_send(packet.as_ptr(), packet.len(), self.tx_tog);
         self.tx_busy = true;
         self.zlp_owed = owes_zlp(packet.len(), mps, self.queue.is_empty());
+        true
     }
 
     /// Sends what the queue holds (the DONE of the loader request among it)
@@ -213,11 +216,8 @@ impl<E: Endpoints> Pipe<E> {
         let bound = FLUSH_BOUND_US.saturating_mul(ticks_per_us);
         while now().wrapping_sub(start) < bound {
             self.poll();
-            if self.tx_ready() {
-                if self.queue.is_empty() && !self.zlp_owed {
-                    return;
-                }
-                self.send_packet();
+            if self.tx_ready() && !self.send_packet() {
+                return;
             }
         }
     }
