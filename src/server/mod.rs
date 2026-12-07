@@ -310,7 +310,11 @@ impl ProtocolServer {
         // The request is parsed where it is and named by place: the borrow
         // of the store ends before the bus is used.
         let (kind, seq, len, admitted) = {
-            let b = bus.store(bytes.clone());
+            // The pipe offers no byte of the held frame; one it did would
+            // wait here until the wire is released.
+            let Ok(b) = bus.store(bytes.clone()) else {
+                return (0, 0);
+            };
             let (rec, len) = match envelope::split(b, MAX_REQUEST) {
                 Ok(Some(r)) => r,
                 Ok(None) => return (0, 0),
@@ -356,16 +360,16 @@ impl ProtocolServer {
 fn make_room<P: Providers>(
     req: osc_bus_controller::engine::Request,
     bus: &mut BusController<P>,
-) -> osc_bus_controller::engine::Request {
+) -> Result<osc_bus_controller::engine::Request, SubmitError> {
     use osc_bus_controller::engine::Request;
     let down = |p: Span, bus: &mut BusController<P>| {
-        bus.store(p.at - 2..p.end()).copy_within(2.., 0);
-        Span {
+        bus.store(p.at - 2..p.end())?.copy_within(2.., 0);
+        Ok(Span {
             at: p.at - 2,
             len: p.len,
-        }
+        })
     };
-    match req {
+    Ok(match req {
         Request::Exchange {
             id,
             inst,
@@ -374,7 +378,7 @@ fn make_room<P: Providers>(
         } => Request::Exchange {
             id,
             inst,
-            payload: down(payload, bus),
+            payload: down(payload, bus)?,
             stream_window_us,
         },
         Request::TbExchange {
@@ -388,12 +392,12 @@ fn make_room<P: Providers>(
             cmd,
             addr,
             flags,
-            data: down(data, bus),
+            data: down(data, bus)?,
             expect,
             window_us,
         },
         other => other,
-    }
+    })
 }
 
 impl ProtocolServer {
@@ -459,8 +463,15 @@ impl ProtocolServer {
                 record
             }
             Order::Engine(req) => {
-                let req = if followed { make_room(req, bus) } else { req };
-                self.submit(seq, kind, req, bus, out)
+                let req = if followed {
+                    make_room(req, bus)
+                } else {
+                    Ok(req)
+                };
+                match req {
+                    Ok(req) => self.submit(seq, kind, req, bus, out),
+                    Err(_) => error(out, seq, kind, ErrorCode::Busy),
+                }
             }
             Order::Wire(op) => {
                 let record = wire::handle(op, kind, seq, bus, out);
