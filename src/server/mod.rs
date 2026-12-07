@@ -222,7 +222,9 @@ impl ProtocolServer {
 
     /// Builds the record of the next engine event in `out` and returns its
     /// length. Sets `idle` when no event waits. An event no request owns
-    /// builds nothing (adapter-protocol sec 3).
+    /// builds nothing (adapter-protocol sec 3), and neither does a reply
+    /// whose payload the receive ring overran before the copy: the exchange
+    /// result counts it in `laps`.
     fn pump_one<P: Providers>(
         &mut self,
         bus: &mut BusController<P>,
@@ -242,14 +244,16 @@ impl ProtocolServer {
                 id,
                 inst,
                 payload,
-            } => response::osc_frame(
-                out,
-                a.seq,
-                slot,
-                id.as_byte(),
-                inst.as_byte(),
-                payload.into(),
-            ),
+            } => {
+                let n = payload.len();
+                let Ok(room) = response::osc_frame_room(out, n) else {
+                    return 0;
+                };
+                if payload.copy_to(room).is_err() {
+                    return 0;
+                }
+                response::osc_frame_seal(out, a.seq, slot, id.as_byte(), inst.as_byte(), n)
+            }
             Event::TbFrame {
                 slot,
                 cmd,
@@ -264,7 +268,14 @@ impl ProtocolServer {
                     addr,
                     flags,
                 };
-                response::tb_frame(out, a.seq, slot, head, data.into())
+                let n = data.len();
+                let Ok(room) = response::tb_frame_room(out, n) else {
+                    return 0;
+                };
+                if data.copy_to(room).is_err() {
+                    return 0;
+                }
+                response::tb_frame_seal(out, a.seq, slot, head, n)
             }
             Event::Done(t) => {
                 self.active = None;
@@ -732,6 +743,26 @@ mod tests {
         // Retired: the next exchange is accepted.
         r.send(&ping(0x1235, 5));
         assert!(r.take().is_empty(), "accepted, no ERROR");
+    }
+
+    /// The ring laps between the engine's walk and the server's copy of the
+    /// payload: no FRAME is queued, and the exchange result counts the lap.
+    #[test]
+    fn a_reply_the_ring_overran_before_its_copy_queues_no_frame() {
+        let mut r = rig();
+        r.send(&ping(0x1234, 5));
+        r.bus.on_tx_complete();
+        r.ring.frame(&sealed_status(5, ResultCode::Ok, &[7, 0, 1]));
+        // The walk reads the count once, the copy's read sees the lap.
+        r.ring.lap_after_reads(1);
+        r.pump();
+        let got = r.take();
+        let [Resp::Done { seq, kind, result }] = &got[..] else {
+            panic!("only the DONE, got {got:?}");
+        };
+        assert_eq!((*seq, *kind), (0x1234, OSC_EXCHANGE));
+        let x = Exchange::parse(result).expect("exchange result");
+        assert_eq!((x.outcome, x.frames, x.laps), (Outcome::Complete, 1, 1));
     }
 
     #[test]

@@ -19,7 +19,7 @@ instrument = ["osc-adapter-protocol/instrument", "osc-bus-controller/bench"]
 [dependencies]
 dma-buffers          = "0.1"
 heapless             = { version = "0.9", default-features = false }
-osc-adapter-protocol = { git = "https://github.com/OpenServoCore/osc-adapter-protocol", branch = "main", features = ["dma-buffers"] }
+osc-adapter-protocol = { git = "https://github.com/OpenServoCore/osc-adapter-protocol", branch = "main" }
 osc-bus-controller   = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
 osc-protocol         = { version = "0.1", features = ["dma-buffers"] }
 osc-servo-abi        = { git = "https://github.com/OpenServoCore/osc-servo-abi", branch = "main" }
