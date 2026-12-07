@@ -8,8 +8,7 @@ use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::result::Exchange;
 
 use osc_bus_controller::command::{Outcome as EngineOutcome, TbExpect};
-use osc_bus_controller::engine::shape::InvalidReason;
-use osc_bus_controller::engine::{self, Span, Terminal, window_fits};
+use osc_bus_controller::engine::{self, InvalidReason, Span, Terminal, window_fits};
 use osc_bus_controller::traits::Deadline;
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;

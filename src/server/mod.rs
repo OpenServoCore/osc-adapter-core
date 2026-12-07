@@ -525,8 +525,8 @@ mod tests {
     use osc_adapter_protocol::envelope::KIND_NONE;
     use osc_adapter_protocol::kind::*;
     use osc_adapter_protocol::result::{Exchange, RESET_WATCHDOG};
-    use osc_bus_controller::engine::tb_framer::tb_crc;
     use osc_bus_controller::testutil::{FakeDeadline, WireOp, sealed_status};
+    use tinyboot_protocol::crc::{CRC_INIT, crc16};
 
     /// The adapter's chip features as the rig's server holds them.
     const CHIP: u16 = Features::RAILS | Features::ADAPTER_IAP;
@@ -1657,7 +1657,7 @@ mod tests {
         let [n0, n1] = (data.len() as u16).to_le_bytes();
         let mut f = vec![0xAA, 0x55, cmd, status, a0, a1, a2, flags, n0, n1];
         f.extend_from_slice(data);
-        let crc = tb_crc(0xFFFF, &f);
+        let crc = crc16(CRC_INIT, &f);
         f.extend_from_slice(&crc.to_le_bytes());
         f
     }
