@@ -1,5 +1,5 @@
 //! The IN queue: response records staged in the IN storage between the
-//! link server and the bulk IN packets. The server builds each record in
+//! protocol server and the bulk IN packets. The server builds each record in
 //! room the queue reserves in the storage, and the controller sends each
 //! packet straight from it.
 
@@ -20,7 +20,7 @@ pub const IN_ALIGN: usize = 4;
 /// the end of the storage, so every packet is one contiguous span.
 pub(super) type InQueue = Queue<IN_QUEUE_LEN, IN_ALIGN>;
 
-/// The IN queue as the link server's [`RecordSink`]. Each record goes in
+/// The IN queue as the protocol server's [`RecordSink`]. Each record goes in
 /// room the queue reserves in the IN storage.
 pub struct InSink<'a> {
     pub(super) queue: &'a mut InQueue,

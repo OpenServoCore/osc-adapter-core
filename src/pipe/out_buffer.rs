@@ -1,5 +1,5 @@
 //! The request buffer: the controller writes each bulk OUT packet into it,
-//! the link server parses the requests where they were written, and the
+//! the protocol server parses the requests where they were written, and the
 //! bus sends a request's frame from the request's own bytes. A request that
 //! a packet ends inside stays in place, and the next packet is written
 //! right behind it, so the request is whole without a copy.

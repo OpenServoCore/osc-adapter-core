@@ -12,8 +12,8 @@ use osc_protocol::build;
 use osc_protocol::wire::{Id, Inst, Opcode};
 
 use super::*;
-use crate::link::{AdapterRequest, MAX_REQUEST, MAX_RESPONSE, RecordSink};
-use crate::testutil::link::{Resp, Rig, req, rig_on};
+use crate::server::{AdapterRequest, MAX_REQUEST, MAX_RESPONSE, RecordSink};
+use crate::testutil::server::{Resp, Rig, req, rig_on};
 use crate::testutil::{EpOp, FakeEndpoints};
 use crate::traits::UsbEvent;
 use osc_bus_controller::testutil::WireOp;
@@ -1380,7 +1380,7 @@ fn wire_request(_: u16, _: &[u8], _: &mut Vec<Vec<u8>>) -> Vec<u8> {
     unreachable!("instrument kinds need the bench feature")
 }
 
-/// Requests of every size the link takes, cut into packets anywhere, with
+/// Requests of every size the server takes, cut into packets anywhere, with
 /// the queue, the host's reads and the bus each running at their own pace:
 /// the bus sees exactly the frames requested, in order, and every request
 /// is answered once, in order of arrival. The fake refuses an OUT address

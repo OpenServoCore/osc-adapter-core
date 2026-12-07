@@ -1,5 +1,5 @@
 //! The sizes of the link records and of the buffer requests are received
-//! into, and the sink responses are built in. The pipe and the link server
+//! into, and the sink responses are built in. The pipe and the protocol server
 //! share them, and this module depends on neither.
 
 /// Largest request the adapter accepts, `len` included: comfortably past
