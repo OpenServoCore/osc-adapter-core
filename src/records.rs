@@ -9,8 +9,9 @@ pub const MAX_REQUEST: usize = 512;
 /// full osc status, an edge drain at its cap.
 pub const MAX_RESPONSE: usize = 300;
 /// Bytes of request buffer the [`Endpoints`](crate::traits::Endpoints)
-/// provider owns: the engine's frame store.
-pub use osc_bus_controller::traits::REQUEST_BUFFER_LEN;
+/// provider owns: the engine's frame store, whose
+/// [`FrameStore::LEN`](osc_bus_controller::traits::FrameStore::LEN) this is.
+pub const REQUEST_BUFFER_LEN: usize = 2048;
 
 /// Where outbound records go (the USB IN queue, a test log, a simulated
 /// pipe). The server asks for room before it takes a request or an engine
