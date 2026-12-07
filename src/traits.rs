@@ -60,8 +60,8 @@ pub enum UsbEvent {
 /// - The speed, as [`HIGH_SPEED_CAPABLE`](Endpoints::HIGH_SPEED_CAPABLE)
 ///   and [`high_speed`](Endpoints::high_speed) say.
 pub trait Endpoints {
-    /// True for a controller that can run at high speed, also when the link
-    /// runs at full speed. A controller that cannot has DEVICE_QUALIFIER
+    /// True for a controller that can run at high speed, also when the USB
+    /// connection runs at full speed. A controller that cannot has DEVICE_QUALIFIER
     /// stalled (USB 2.0 sec 9.6.2).
     const HIGH_SPEED_CAPABLE: bool;
     /// The alignment, a power of two, of every bulk packet the driver
@@ -83,7 +83,7 @@ pub trait Endpoints {
     /// transfer is finished. A finished bus reset leaves the device at
     /// address 0.
     fn finish(&mut self, event: UsbEvent);
-    /// Returns true when the link runs at high speed.
+    /// Returns true when the USB connection runs at high speed.
     fn high_speed(&self) -> bool;
     /// Takes the address a SET_ADDRESS request assigns. Called while the
     /// driver handles the request's SETUP, before its status stage. The

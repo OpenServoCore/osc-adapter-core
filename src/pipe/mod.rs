@@ -1,10 +1,10 @@
 //! The USB pipe: a vendor-class device with endpoint 0 for control
 //! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
-//! records out), link sec 8. It answers enumeration and the vendor
+//! records out), adapter-protocol sec 11. It answers enumeration and the vendor
 //! OPEN_SESSION request, keeps the data toggles and the sessions, receives
 //! the requests in place in its request buffer, and stages the outbound
 //! records in its IN queue, whose storage the controller sends from. The
-//! link layer owns the framing of the bytes it carries, and the bus sends
+//! protocol server owns the framing of the bytes it carries, and the bus sends
 //! each frame from the request buffer, so the pipe writes no packet over a
 //! frame the bus still sends from.
 //!
@@ -25,7 +25,7 @@ pub use in_queue::{IN_ALIGN, IN_QUEUE_LEN, InSink};
 
 use core::ops::Range;
 
-use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
+use osc_adapter_protocol::usb;
 
 use crate::records::{MAX_REQUEST, MAX_RESPONSE};
 use crate::traits::{Endpoints, UsbEvent};
@@ -41,7 +41,7 @@ use out_buffer::OutBuffer;
 pub const FLUSH_BOUND_US: u32 = 100_000;
 
 // The `(bmRequestType, bRequest)` pairs the pipe answers: USB 2.0 sec 9.4,
-// and link sec 8.2 for OPEN_SESSION.
+// and adapter-protocol sec 11 for OPEN_SESSION.
 const GET_STATUS_DEVICE: (u8, u8) = (0x80, 0);
 const GET_STATUS_INTERFACE: (u8, u8) = (0x81, 0);
 const GET_STATUS_ENDPOINT: (u8, u8) = (0x82, 0);
@@ -53,7 +53,7 @@ const SET_CONFIGURATION: (u8, u8) = (0x00, 9);
 const GET_INTERFACE: (u8, u8) = (0x81, 10);
 const SET_INTERFACE: (u8, u8) = (0x01, 11);
 const MS_OS_DESCRIPTOR: (u8, u8) = (0xC0, MS_VENDOR_CODE);
-const OPEN_SESSION: (u8, u8) = (0x41, USB_REQ_OPEN_SESSION);
+const OPEN_SESSION: (u8, u8) = (0x41, usb::OPEN_SESSION);
 
 /// The bmRequestType bit set when a request's data stage runs device to
 /// host.

@@ -5,8 +5,13 @@ use std::collections::VecDeque;
 use std::vec;
 use std::vec::Vec;
 
-use osc_adapter_link::record::{self as rec, ADAPTER_IAP, HEADER};
-use osc_adapter_link::usb::{PID, USB_REQ_OPEN_SESSION, VID};
+use osc_adapter_protocol::EncodeError;
+use osc_adapter_protocol::code::ErrorCode;
+use osc_adapter_protocol::envelope::{HEADER, SEQ_NONE};
+use osc_adapter_protocol::kind::{self, ADAPTER_IAP};
+use osc_adapter_protocol::response;
+use osc_adapter_protocol::result::Encode;
+use osc_adapter_protocol::usb::{OPEN_SESSION, PID, VID};
 use osc_protocol::buf::FrameBuf;
 use osc_protocol::build;
 use osc_protocol::wire::{Id, Inst, Opcode};
@@ -164,7 +169,7 @@ fn arm(p: &mut Pipe<FakeEndpoints>, bytes: &[u8]) {
 
 /// One whole request of `len` bytes, `len` 5 or more.
 fn request(seq: u16, len: usize) -> Vec<u8> {
-    req(rec::GET_INFO, seq, &vec![0x5A; len - 5])
+    req(kind::GET_INFO, seq, &vec![0x5A; len - 5])
 }
 
 /// The toggle of the last OUT park since the last clear.
@@ -418,7 +423,7 @@ fn a_no_data_request_with_a_nonzero_wlength_stalls_and_changes_nothing() {
         setup(0x00, 9, 0, 0, 1),
         setup(0x01, 11, 0, 0, 1),
         setup(0x02, 1, 0, 0x81, 1),
-        setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 1),
+        setup(0x41, OPEN_SESSION, 0, 0, 1),
     ] {
         assert_eq!(
             step(&mut p, &ep, other),
@@ -440,7 +445,7 @@ fn open_session_stalls_before_the_device_is_configured() {
     let (mut p, ep) = pipe(true);
     step(&mut p, &ep, UsbEvent::BusReset);
     assert!(p.take_new_session());
-    let ops = step(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+    let ops = step(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
     assert!(ops.contains(&EpOp::Ep0Stall));
     assert!(!p.take_new_session());
 }
@@ -575,7 +580,7 @@ fn open_session_opens_a_session_and_keeps_both_toggles() {
     arm(&mut p, &[3; 20]);
     ep.host_out(&request(3, 5), true);
     p.poll();
-    let ops = control_write(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+    let ops = control_write(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
     assert_eq!(
         ops[..3],
         [EpOp::Ep0OutNak, EpOp::Ep0InNak, EpOp::InNak],
@@ -743,7 +748,7 @@ fn an_in_completion_set_beside_open_session_moves_the_toggle() {
     arm(&mut p, &[0xA1; 10]);
     ep.latch_with_next_event();
     ep.event(EP1_IN);
-    let ops = control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+    let ops = control_write_beside(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
     let finished: Vec<&EpOp> = ops
         .iter()
         .filter(|op| matches!(op, EpOp::Finish(_)))
@@ -808,7 +813,7 @@ fn answered_after_an_opener_beside_a_packet(how: usize) -> Vec<u16> {
             control_write_beside(&mut p, &ep, setup(0x00, 9, 1, 0, 0));
         }
         _ => {
-            control_write_beside(&mut p, &ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+            control_write_beside(&mut p, &ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
         }
     }
     assert!(p.take_new_session());
@@ -936,16 +941,22 @@ fn host_sends(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, r: &mut Rig, byte
     }
 }
 
+/// A result of 0xEE bytes.
+struct Fill(usize);
+
+impl Encode for Fill {
+    fn encode(&self, dst: &mut [u8]) -> Result<usize, EncodeError> {
+        dst.get_mut(..self.0)
+            .ok_or(EncodeError::DoesNotFit)?
+            .fill(0xEE);
+        Ok(self.0)
+    }
+}
+
 /// A DONE of a whole slot on no request, to fill the queue with.
 fn filler() -> Vec<u8> {
     let mut v = vec![0; MAX_RESPONSE];
-    let n = rec::done(&mut v, rec::SEQ_NONE, rec::GET_INFO, |r| {
-        let n = MAX_RESPONSE - 6;
-        r[..n].fill(0xEE);
-        Ok(n)
-    })
-    .unwrap()
-    .len();
+    let n = response::done(&mut v, SEQ_NONE, kind::GET_INFO, &Fill(MAX_RESPONSE - 6)).unwrap();
     assert_eq!(n, MAX_RESPONSE);
     v
 }
@@ -956,9 +967,7 @@ fn answered(ep: &FakeEndpoints) -> Vec<u16> {
     records(&ep.host_in().concat())
         .iter()
         .filter_map(|r| match Resp::parse(r) {
-            Resp::Done { seq, .. } | Resp::Error { seq, .. } => {
-                (seq != rec::SEQ_NONE).then_some(seq)
-            }
+            Resp::Done { seq, .. } | Resp::Error { seq, .. } => (seq != SEQ_NONE).then_some(seq),
             other => panic!("{other:?}"),
         })
         .collect()
@@ -1182,7 +1191,7 @@ fn frame_at_the_base(
     for packet in request.chunks(mps) {
         host_sends(p, ep, r, packet);
     }
-    assert_eq!(ep.store().in_flight(), Some(HEADER + 4..request.len() + 2));
+    assert_eq!(ep.store().in_flight(), Some(HEADER - 1..request.len() + 2));
     let stream: Vec<u8> = (2..40).flat_map(|seq| request_of(seq, 300)).collect();
     let mut sent = 0;
     while ep.out_accepting() && sent < stream.len() {
@@ -1323,7 +1332,7 @@ fn immediate_requests_are_taken_while_the_bus_holds_a_frame() {
         let frame = a_paced_frame(&mut p, &ep, &mut r, &[0x3C; 8]);
         for n in 0..count {
             assert!(ep.out_accepting(), "mps {mps}: parked after {n} GET_INFO");
-            host_sends(&mut p, &ep, &mut r, &req(rec::GET_INFO, 100 + n, &[]));
+            host_sends(&mut p, &ep, &mut r, &req(kind::GET_INFO, 100 + n, &[]));
             drain(&mut p, &ep);
         }
         assert_eq!(answered(&ep), (100..100 + count).collect::<Vec<u16>>());
@@ -1349,22 +1358,22 @@ fn noreply_write(seq: u16, data: &[u8]) -> (Vec<u8>, Vec<u8>) {
     let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
     let mut payload = [0u8; 256];
     let n = build::write(&mut payload, 0x0100, data).unwrap();
-    let mut body = vec![0, 5, inst.as_byte(), 0, 0, 0, 0];
+    let mut body = vec![5, inst.as_byte()];
     body.extend_from_slice(&payload[..n]);
     let mut frame = FrameBuf::<264>::new();
     frame.start(Id::new(5), inst);
     frame.payload_mut()[..n].copy_from_slice(&payload[..n]);
     let frame = frame.finish(n).unwrap().seal()[1..].to_vec();
-    (req(rec::OSC_EXCHANGE, seq, &body), frame)
+    (req(kind::OSC_EXCHANGE, seq, &body), frame)
 }
 
 /// A WIRE_SEND of `data`, or a WIRE_BURST of it cut in frames, as a
 /// request, with the frames it puts on the bus pushed to `frames`.
-#[cfg(feature = "bench")]
+#[cfg(feature = "instrument")]
 fn wire_request(seq: u16, data: &[u8], frames: &mut Vec<Vec<u8>>) -> Vec<u8> {
     if data.len().is_multiple_of(2) {
         frames.push(data.to_vec());
-        return req(rec::WIRE_SEND, seq, data);
+        return req(kind::WIRE_SEND, seq, data);
     }
     let mut body = Vec::new();
     for frame in data.chunks(1 + data.len() / 3) {
@@ -1372,12 +1381,12 @@ fn wire_request(seq: u16, data: &[u8], frames: &mut Vec<Vec<u8>>) -> Vec<u8> {
         body.extend_from_slice(frame);
         frames.push(frame.to_vec());
     }
-    req(rec::WIRE_BURST, seq, &body)
+    req(kind::WIRE_BURST, seq, &body)
 }
 
-#[cfg(not(feature = "bench"))]
+#[cfg(not(feature = "instrument"))]
 fn wire_request(_: u16, _: &[u8], _: &mut Vec<Vec<u8>>) -> Vec<u8> {
-    unreachable!("instrument kinds need the bench feature")
+    unreachable!("instrument kinds need the instrument feature")
 }
 
 /// Requests of every size the server takes, cut into packets anywhere, with
@@ -1423,11 +1432,11 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
                 let long = i / 1000 % 2 == 1;
                 match rng.below(100) {
                     0..15 if i < steps && unsent.len() < 4 * MAX_REQUEST => {
-                        seq = seq.wrapping_add(1) % rec::SEQ_NONE;
+                        seq = seq.wrapping_add(1) % SEQ_NONE;
                         if bus_seq.is_none() && rng.below(3) == 0 {
                             let len = 1 + rng.below(250) as usize;
                             let data: Vec<u8> = (0..len).map(|i| (i as u16 ^ seq) as u8).collect();
-                            let request = if cfg!(feature = "bench") && rng.below(3) == 0 {
+                            let request = if cfg!(feature = "instrument") && rng.below(3) == 0 {
                                 wire_request(seq, &data, &mut frames)
                             } else {
                                 let (request, frame) = noreply_write(seq, &data);
@@ -1550,7 +1559,7 @@ fn open_a_session(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, how: usize) {
     if how < 2 {
         control_write(p, ep, setup(0x00, 9, 1, 0, 0));
     } else {
-        control_write(p, ep, setup(0x41, USB_REQ_OPEN_SESSION, 0, 0, 0));
+        control_write(p, ep, setup(0x41, OPEN_SESSION, 0, 0, 0));
     }
 }
 
@@ -1758,7 +1767,7 @@ fn a_packet_of_requests_is_answered_in_full_through_the_queue() {
         let (mut p, ep) = enumerated(hs);
         let mut r = rig_on(ep.store());
         let packet: Vec<u8> = (0..102)
-            .flat_map(|seq| req(rec::GET_INFO, seq, &[]))
+            .flat_map(|seq| req(kind::GET_INFO, seq, &[]))
             .collect();
         for chunk in packet.chunks(mps) {
             ep.host_out(chunk, true);
@@ -1782,7 +1791,7 @@ fn a_packet_of_requests_is_answered_in_full_through_the_queue() {
             match Resp::parse(&stream[at..at + len]) {
                 Resp::Done {
                     seq,
-                    kind: rec::GET_INFO,
+                    kind: kind::GET_INFO,
                     ..
                 } => seqs.push(seq),
                 other => panic!("{other:?}"),
@@ -1921,9 +1930,7 @@ fn the_iap_done_and_its_zlp_leave_before_the_reset() {
         let (mut p, ep) = enumerated(hs);
         let mut r = rig_on(ep.store());
         let mut done = [0u8; 16];
-        let done_len = rec::done(&mut done, 0x31, ADAPTER_IAP, |_| Ok(0))
-            .unwrap()
-            .len();
+        let done_len = response::done(&mut done, 0x31, ADAPTER_IAP, &()).unwrap();
         queue(&mut p, &vec![0xF0; mps - done_len]);
         ep.host_out(&req(ADAPTER_IAP, 0x31, &[]), true);
         p.poll();
@@ -1990,12 +1997,12 @@ const STALL_REQUEST_LEN: usize = 65;
 /// held in the request buffer.
 fn stall_request(seq: u16) -> Vec<u8> {
     let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
-    let data = [0; STALL_REQUEST_LEN - HEADER - 7 - 2];
+    let data = [0; STALL_REQUEST_LEN - HEADER - 2 - 2];
     let mut payload = [0u8; STALL_REQUEST_LEN];
     let n = build::write(&mut payload, 0, &data).unwrap();
-    let mut body = vec![0, 0, inst.as_byte(), 0, 0, 0, 0];
+    let mut body = vec![0, inst.as_byte()];
     body.extend_from_slice(&payload[..n]);
-    let request = req(rec::OSC_EXCHANGE, seq, &body);
+    let request = req(kind::OSC_EXCHANGE, seq, &body);
     assert_eq!(request.len(), STALL_REQUEST_LEN);
     request
 }
@@ -2110,8 +2117,8 @@ fn stall_then_read(hs: bool, mps: usize, transfers: usize) -> Stalled {
         .iter()
         .map(|&seq| Resp::Error {
             seq,
-            kind: rec::OSC_EXCHANGE,
-            code: rec::ERR_BAD_ID,
+            kind: kind::OSC_EXCHANGE,
+            code: ErrorCode::BadId,
         })
         .collect();
     assert_eq!(

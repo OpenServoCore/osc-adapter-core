@@ -37,7 +37,7 @@ impl RecordSink for InSink<'_> {
     }
 }
 
-/// Every burst ends in a short packet (link sec 8.1). A host read completes
+/// Every burst ends in a short packet (adapter-protocol sec 11). A host read completes
 /// only on one, so a burst that ends on a full packet sits unread until the
 /// next record arrives unless a zero-length packet follows.
 pub(super) fn owes_zlp(sent: usize, mps: usize, drained: bool) -> bool {
