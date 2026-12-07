@@ -123,8 +123,12 @@ pub(super) fn exchange_of(t: &Terminal, a: &Active) -> Exchange {
         EngineOutcome::Complete => Outcome::Complete,
         EngineOutcome::Timeout { slot } if a.chain => Outcome::Timeout { slot },
         EngineOutcome::Timeout { .. } => Outcome::Timeout { slot: a.next_slot },
-        // An engine outcome that no protocol byte names yet.
-        _ => Outcome::Other(u8::MAX),
+        // An engine outcome the protocol cannot name fails the request:
+        // adapter-protocol sec 4 forbids an outcome the client did not ask for.
+        _ => {
+            debug_assert!(false, "an engine outcome the protocol cannot name");
+            Outcome::Timeout { slot: 0 }
+        }
     };
     x.tick = t.tick;
     x.frames = t.evidence.statuses.saturating_sub(a.lost);
