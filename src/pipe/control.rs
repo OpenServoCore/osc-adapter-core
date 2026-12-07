@@ -132,6 +132,7 @@ const STRING_UNITS_MAX: usize = (u8::MAX as usize - 2) / 2;
 pub const SERIAL_MAX: usize = 16;
 
 /// What the device descriptors say about the board the pipe runs on.
+#[derive(Debug)]
 pub struct Identity<'a> {
     /// The product string, at most 126 UTF-16 code units: one string
     /// descriptor.

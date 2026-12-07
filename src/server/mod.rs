@@ -62,7 +62,12 @@ pub enum AdapterRequest {
     EnterLoader,
     /// Drive the DUT power rails to this absolute state. A rail the board
     /// lacks ([`Rails::present`]) is always false.
-    SetRails { v3v3: bool, v5: bool },
+    SetRails {
+        /// The 3V3 rail is on.
+        v3v3: bool,
+        /// The 5V rail is on.
+        v5: bool,
+    },
 }
 
 /// The board's target power rails, in the bits of the RAILS request: bit 0
@@ -77,7 +82,7 @@ pub struct Rails {
 
 /// The bus request the engine is working on: its DONE echoes the kind and
 /// takes the kind's result layout.
-#[derive(Clone, Copy)]
+#[derive(Debug, Clone, Copy)]
 struct Active {
     seq: u16,
     kind: u8,
@@ -107,6 +112,7 @@ impl Active {
 /// plus the rails mirror (the server is the rails' only writer after boot,
 /// so masked sets compose against it). Each request is a flag of its own,
 /// because one delivery may answer both before the chip takes either.
+#[derive(Debug)]
 struct AdapterState {
     /// The mirror changed since the chip last took a `SetRails`.
     rails_dirty: bool,
@@ -117,6 +123,10 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
+/// The adapter's side of the OSC adapter protocol: it serves the requests
+/// the pipe receives, drives the bus engine and turns its events into
+/// records.
+#[derive(Debug)]
 pub struct ProtocolServer {
     /// A framing breach (adapter-protocol sec 3.5) or an accepted
     /// ADAPTER_IAP, whose DONE is the last record (adapter-protocol

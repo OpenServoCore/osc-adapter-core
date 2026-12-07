@@ -26,6 +26,12 @@ pub struct InSink<'a> {
     pub(super) queue: &'a mut InQueue,
 }
 
+impl core::fmt::Debug for InSink<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("InSink").finish_non_exhaustive()
+    }
+}
+
 impl RecordSink for InSink<'_> {
     fn record(&mut self, build: impl FnOnce(&mut [u8]) -> usize) -> bool {
         let Ok(mut room) = self.queue.reserve(MAX_RESPONSE) else {

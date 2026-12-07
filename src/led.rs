@@ -6,6 +6,7 @@ use osc_bus_controller::traits::tick_reached;
 
 use crate::traits::{DigitalOut, Level};
 
+/// The activity LED on pin `P`.
 pub struct Led<P: DigitalOut> {
     pin: P,
     active: Level,
@@ -15,6 +16,17 @@ pub struct Led<P: DigitalOut> {
     /// strobe the idle LED.
     until: Option<u32>,
     on: bool,
+}
+
+impl<P: DigitalOut> core::fmt::Debug for Led<P> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Led")
+            .field("active", &self.active)
+            .field("pulse_ticks", &self.pulse_ticks)
+            .field("until", &self.until)
+            .field("on", &self.on)
+            .finish_non_exhaustive()
+    }
 }
 
 impl<P: DigitalOut> Led<P> {

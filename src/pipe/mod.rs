@@ -74,6 +74,19 @@ pub struct Pipe<E: Endpoints> {
     zlp_owed: bool,
 }
 
+impl<E: Endpoints> core::fmt::Debug for Pipe<E> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.debug_struct("Pipe")
+            .field("configured", &self.configured)
+            .field("tx_busy", &self.tx_busy)
+            .field("tx_tog", &self.tx_tog)
+            .field("rx_tog", &self.rx_tog)
+            .field("new_session", &self.new_session)
+            .field("zlp_owed", &self.zlp_owed)
+            .finish_non_exhaustive()
+    }
+}
+
 impl<E: Endpoints> Pipe<E> {
     /// Returns a pipe that waits for the host's bus reset. `identity` fills
     /// the product and serial number strings and the power draw.
