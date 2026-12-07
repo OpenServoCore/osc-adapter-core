@@ -8,7 +8,7 @@ use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::result::Exchange;
 
 use osc_bus_controller::command::{Outcome as EngineOutcome, TbExpect};
-use osc_bus_controller::engine::{self, InvalidReason, Span, Terminal, window_fits};
+use osc_bus_controller::engine::{InvalidReason, Span, StagedCommand, Terminal, window_fits};
 use osc_bus_controller::traits::Deadline;
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
@@ -22,7 +22,7 @@ pub(super) enum Order {
     Rails { state: u8, mask: u8 },
     AdapterIap,
     SetBus { mode: BusMode, bps: u32 },
-    Engine(engine::Request),
+    Engine(StagedCommand),
     Wire(wire::Op),
 }
 
@@ -43,11 +43,10 @@ pub(super) fn to_engine<D: Deadline>(
             BusMode::Tinyboot if features & Features::TINYBOOT != 0 => Order::SetBus { mode, bps },
             _ => return Err(ErrorCode::Unsupported),
         },
-        Request::OscExchange { id, inst, .. } => Order::Engine(engine::Request::Exchange {
+        Request::OscExchange { id, inst, .. } => Order::Engine(StagedCommand::Exchange {
             id: Id::new(id),
             inst: Inst::from_byte(inst),
             payload: tail,
-            stream_window_us: None,
         }),
         Request::OscStream {
             window_us,
@@ -58,15 +57,15 @@ pub(super) fn to_engine<D: Deadline>(
             if !window_fits::<D>(window_us) {
                 return Err(ErrorCode::Malformed);
             }
-            Order::Engine(engine::Request::Exchange {
+            Order::Engine(StagedCommand::ExchangeStream {
                 id: Id::new(id),
                 inst: Inst::from_byte(inst),
                 payload: tail,
-                stream_window_us: Some(window_us),
+                window_us,
             })
         }
-        Request::OscRescue => Order::Engine(engine::Request::Rescue),
-        Request::OscDeadline { us } => Order::Engine(engine::Request::SetResponseDeadline { us }),
+        Request::OscRescue => Order::Engine(StagedCommand::Rescue),
+        Request::OscDeadline { us } => Order::Engine(StagedCommand::SetResponseDeadline { us }),
         Request::TbExchange {
             expect,
             cmd,
@@ -74,23 +73,21 @@ pub(super) fn to_engine<D: Deadline>(
             flags,
             ..
         } => {
-            let window_us = expect.window_us();
-            let expect = match expect {
-                Expect::None => TbExpect::None,
-                Expect::One { .. } => TbExpect::One,
-                Expect::Collect { .. } => TbExpect::Collect,
-                _ => return Err(ErrorCode::Malformed),
-            };
-            if !window_fits::<D>(window_us) {
+            if !window_fits::<D>(expect.window_us()) {
                 return Err(ErrorCode::Malformed);
             }
-            Order::Engine(engine::Request::TbExchange {
+            let expect = match expect {
+                Expect::None => TbExpect::None,
+                Expect::One { window_us } => TbExpect::One { window_us },
+                Expect::Collect { window_us } => TbExpect::Collect { window_us },
+                _ => return Err(ErrorCode::Malformed),
+            };
+            Order::Engine(StagedCommand::TbExchange {
                 cmd,
                 addr,
                 flags,
                 data: tail,
                 expect,
-                window_us,
             })
         }
         ref other => Order::Wire(wire::op(other, tail)?),
@@ -99,13 +96,13 @@ pub(super) fn to_engine<D: Deadline>(
 
 /// The engine's rate change for SET_BUS, `Err(BadRate)` for a rate the mode
 /// does not define (adapter-protocol sec 6).
-pub(super) fn bus_baud(mode: BusMode, bps: u32) -> Result<engine::Request, ErrorCode> {
+pub(super) fn bus_baud(mode: BusMode, bps: u32) -> Result<StagedCommand, ErrorCode> {
     let defined = match mode {
         BusMode::Osc => BaudRate::from_hz(bps).is_some(),
         _ => TB_RATES.contains(&bps),
     };
     if defined {
-        Ok(engine::Request::BusBaud { bps })
+        Ok(StagedCommand::BusBaud { bps })
     } else {
         Err(ErrorCode::BadRate)
     }
