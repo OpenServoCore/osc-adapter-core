@@ -1,31 +1,33 @@
 //! The protocol server: the chip-agnostic server that bridges pipe records
-//! (`osc_adapter_link::record`) to the engine, and the adapter's own size
-//! limits, which INFO reports (link sec 4.1). Pipe bytes in, engine commands
-//! down, engine events up, records out. Sans-io: the chip (or a test) offers
-//! `on_pipe` where the bytes the carrier received and not yet taken are in
-//! the engine's frame store, and the server builds records in the slots of
-//! a [`RecordSink`]; nothing here knows about USB. A bus request's frame is
+//! to the engine, and the adapter's own size limits, which INFO reports
+//! (adapter-protocol sec 5). Pipe bytes in, engine commands down, engine
+//! events up, records out. Sans-io: the chip (or a test) offers `on_pipe`
+//! where the bytes the carrier received and not yet taken are in the
+//! engine's frame store, and the server builds records in the slots of a
+//! [`RecordSink`]; nothing here knows about USB. A bus request's frame is
 //! sent from the bytes of the request itself.
-//! Depends on `engine`; the engine never depends on this.
+//! Depends on the bus engine; the engine never depends on this.
 
 use core::ops::Range;
 
-use osc_protocol::wire::{Id, Inst};
-use osc_servo_abi::baud::BaudRate;
+use osc_adapter_protocol::code::{BusMode, ErrorCode, Features};
+use osc_adapter_protocol::envelope::{self, HEADER, SEQ_NONE};
+use osc_adapter_protocol::kind::{self, Class};
+use osc_adapter_protocol::request::Request;
+use osc_adapter_protocol::response::{self, TbHead};
+use osc_adapter_protocol::result::{BusState, Diag, Info, RailState};
+use osc_adapter_protocol::{DecodeError, EncodeError};
 
-use osc_adapter_link::record::{self as rec, ExchangeResult, HEADER, Info, KIND_NONE, SEQ_NONE};
-use osc_adapter_link::request::TbExpect;
-
-use osc_bus_controller::engine::shape::InvalidReason;
-use osc_bus_controller::engine::{
-    BusController, Event, MAX_TB_PAYLOAD, Request, Span, SubmitError, Terminal, window_fits,
-};
+use osc_bus_controller::engine::{BusController, Event, MAX_TB_PAYLOAD, Span, SubmitError};
 use osc_bus_controller::traits::{Deadline, Providers};
 
 use crate::records::REQUEST_BUFFER_LEN;
 
-#[cfg_attr(not(feature = "bench"), path = "wire_stub.rs")]
+mod engine;
+#[cfg_attr(not(feature = "instrument"), path = "wire_stub.rs")]
 mod wire;
+
+use engine::Order;
 
 pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
 pub use osc_bus_controller::traits::DRAIN_MAX;
@@ -37,8 +39,8 @@ pub const WIRE_BURST_STREAM_MAX: usize = MAX_REQUEST - HEADER;
 /// Returns the length of a record built in a sink's room, or 0, which
 /// queues nothing, for a record that did not fit. Every record fits in
 /// [`MAX_RESPONSE`] bytes, so the 0 does not occur.
-fn built(record: Result<&[u8], rec::Error>) -> usize {
-    record.map_or(0, <[u8]>::len)
+fn built(record: Result<usize, EncodeError>) -> usize {
+    record.unwrap_or(0)
 }
 
 /// An adapter-level action a request asked for: nothing the engine serves,
@@ -54,7 +56,7 @@ pub enum AdapterRequest {
 }
 
 /// The board's target power rails, in the bits of the RAILS request: bit 0
-/// is 3V3, bit 1 is 5V (link sec 4.2).
+/// is 3V3, bit 1 is 5V (adapter-protocol sec 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rails {
     /// The rails the board has. A RAILS request leaves the others off.
@@ -81,54 +83,53 @@ struct AdapterState {
     enter_loader: bool,
     rails: u8,
     rails_present: u8,
-    diag: rec::Diag,
+    diag: Diag,
     uptime_ticks: u64,
 }
 
 pub struct ProtocolServer {
-    /// A framing breach (link sec 3.3) left the stream without a resync
-    /// point: every pipe byte is ignored until the next session.
+    /// A framing breach (adapter-protocol sec 3) left the stream without a
+    /// resync point: every pipe byte is ignored until the next session.
     breached: bool,
     features: u16,
-    /// The bus mode (link sec 5), `MODE_OSC` until a SET_BUS moves it.
-    mode: u8,
+    /// The bus mode (adapter-protocol sec 6), osc until a SET_BUS moves it.
+    mode: BusMode,
     active: Option<Active>,
     adapter: AdapterState,
 }
 
 impl ProtocolServer {
-    /// `features`: what the chip has (`FEATURE_RAILS`, `FEATURE_ADAPTER_IAP`,
-    /// `FEATURE_TINYBOOT`).
-    /// The server adds `FEATURE_INSTRUMENT` when it serves the instrument
+    /// `features`: what the chip has (`Features::RAILS`,
+    /// `Features::ADAPTER_IAP`, `Features::TINYBOOT`).
+    /// The server adds `Features::INSTRUMENT` when it serves the instrument
     /// kinds and drops any bit it has no handler for. `rails` is the board's
     /// rails and their state at boot, which RAILS reports until a request
     /// changes it.
     pub fn new(features: u16, rails: Rails) -> Self {
-        let instrument = if cfg!(feature = "bench") {
-            rec::FEATURE_INSTRUMENT
+        let instrument = if cfg!(feature = "instrument") {
+            Features::INSTRUMENT
         } else {
             0
         };
         Self {
             breached: false,
-            features: features
-                & (rec::FEATURE_RAILS | rec::FEATURE_ADAPTER_IAP | rec::FEATURE_TINYBOOT)
+            features: features & (Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT)
                 | instrument,
-            mode: rec::MODE_OSC,
+            mode: BusMode::Osc,
             active: None,
             adapter: AdapterState {
                 rails_dirty: false,
                 enter_loader: false,
                 rails: rails.boot & rails.present,
                 rails_present: rails.present,
-                diag: rec::Diag::default(),
+                diag: Diag::default(),
                 uptime_ticks: 0,
             },
         }
     }
 
     /// Install the chip's boot diagnostics; every INFO carries them.
-    pub fn set_diag(&mut self, diag: rec::Diag) {
+    pub fn set_diag(&mut self, diag: Diag) {
         self.adapter.diag = diag;
     }
 
@@ -156,16 +157,17 @@ impl ProtocolServer {
         }
     }
 
-    /// A new host session opened on the pipe (link sec 2): cancel the
-    /// outstanding op, so the new session finds the bus free and in osc mode
-    /// (the cancel returns a non-osc rate to 500000). The carrier drops its
-    /// own unsent bytes and the start of a request it holds.
+    /// A new host session opened on the pipe (adapter-protocol sec 2):
+    /// cancel the outstanding op, so the new session finds the bus free and
+    /// in osc mode (the cancel returns a non-osc rate to 500000). The
+    /// carrier drops its own unsent bytes and the start of a request it
+    /// holds.
     /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
     /// state are the bus's, not the session's, and persist.
     pub fn reset_session<P: Providers>(&mut self, bus: &mut BusController<P>) {
         self.breached = false;
         self.active = None;
-        self.mode = rec::MODE_OSC;
+        self.mode = BusMode::Osc;
         bus.cancel();
     }
 
@@ -174,10 +176,11 @@ impl ProtocolServer {
     /// are in the bus's frame store, in the order received, and they are
     /// parsed where they are. A request drives the engine and answers into
     /// `sink`, and it is taken only while `sink` has a slot for its answer
-    /// (link sec 3.2). The server stops short at a request the sink has no
-    /// slot for, or at the start of a request whose rest has not arrived.
-    /// The caller offers the bytes left again, with the rest of the request
-    /// behind them. After a framing breach every byte is taken and ignored.
+    /// (adapter-protocol sec 3). The server stops short at a request the
+    /// sink has no slot for, or at the start of a request whose rest has not
+    /// arrived. The caller offers the bytes left again, with the rest of the
+    /// request behind them. After a framing breach every byte is taken and
+    /// ignored.
     ///
     /// A bus request's frame is sent from the request's own bytes, with its
     /// CRC in the two bytes behind the request when nothing follows it in
@@ -218,61 +221,67 @@ impl ProtocolServer {
     }
 
     /// Builds the record of the next engine event in `out` and returns its
-    /// length. Sets `idle` when no event waits.
+    /// length. Sets `idle` when no event waits. An event no request owns
+    /// builds nothing (adapter-protocol sec 3).
     fn pump_one<P: Providers>(
         &mut self,
         bus: &mut BusController<P>,
         out: &mut [u8],
         idle: &mut bool,
     ) -> usize {
-        built(match bus.poll() {
-            Some(Event::Status {
+        let Some(event) = bus.poll() else {
+            *idle = true;
+            return 0;
+        };
+        let Some(a) = self.active else {
+            return 0;
+        };
+        built(match event {
+            Event::Status {
                 slot,
                 id,
                 inst,
                 payload,
-            }) => {
-                let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                rec::osc_frame(out, seq, slot, id.as_byte(), inst.as_byte(), payload)
-            }
-            Some(Event::TbFrame {
+            } => response::osc_frame(
+                out,
+                a.seq,
+                slot,
+                id.as_byte(),
+                inst.as_byte(),
+                payload.into(),
+            ),
+            Event::TbFrame {
                 slot,
                 cmd,
                 status,
                 addr,
                 flags,
                 data,
-            }) => {
-                let seq = self.active.map_or(SEQ_NONE, |a| a.seq);
-                rec::tb_frame(out, seq, slot, cmd, status, addr, flags, data)
+            } => {
+                let head = TbHead {
+                    cmd,
+                    status,
+                    addr,
+                    flags,
+                };
+                response::tb_frame(out, a.seq, slot, head, data.into())
             }
-            Some(Event::Done(t)) => {
-                let a = self.take_active();
-                let (mode, bps) = (self.mode, bus.bps());
-                rec::done(out, a.seq, a.kind, |r| match a.kind {
-                    rec::SET_BUS => {
-                        let [b0, b1, b2, b3] = bps.to_le_bytes();
-                        *r.first_chunk_mut().ok_or(rec::Error::DoesNotFit)? =
-                            [mode, b0, b1, b2, b3];
-                        Ok(5)
+            Event::Done(t) => {
+                self.active = None;
+                match a.kind {
+                    kind::SET_BUS => {
+                        let mut state = BusState::default();
+                        state.mode = self.mode;
+                        state.bps = bus.bps();
+                        response::done(out, a.seq, a.kind, &state)
                     }
-                    rec::OSC_DEADLINE => Ok(0),
-                    _ => exchange_result(&t).write(r),
-                })
+                    kind::OSC_DEADLINE => response::done(out, a.seq, a.kind, &()),
+                    _ => response::done(out, a.seq, a.kind, &engine::exchange_of(&t)),
+                }
             }
-            Some(Event::WireDone { tick }) => {
-                let a = self.take_active();
-                rec::done(out, a.seq, a.kind, |r| {
-                    if a.kind == rec::WIRE_BAUD {
-                        return Ok(0);
-                    }
-                    *r.first_chunk_mut().ok_or(rec::Error::DoesNotFit)? = tick.to_le_bytes();
-                    Ok(4)
-                })
-            }
-            None => {
-                *idle = true;
-                return 0;
+            Event::WireDone { tick } => {
+                self.active = None;
+                return wire::released(out, a.seq, a.kind, tick);
             }
         })
     }
@@ -287,173 +296,57 @@ impl ProtocolServer {
         out: &mut [u8],
     ) -> (usize, usize) {
         let avail = bytes.len();
-        let b = bus.store(bytes.clone());
-        let Some(len) = b.get(..2) else {
-            return (0, 0);
+        // The request is parsed where it is and named by place: the borrow
+        // of the store ends before the bus is used.
+        let (kind, seq, len, admitted) = {
+            let b = bus.store(bytes.clone());
+            let (rec, len) = match envelope::split(b, MAX_REQUEST) {
+                Ok(Some(r)) => r,
+                Ok(None) => return (0, 0),
+                Err(_) => return (2, self.breach(out)),
+            };
+            if rec.seq == SEQ_NONE {
+                return (len, self.breach(out));
+            }
+            let body = bytes.start + HEADER;
+            let admitted =
+                kind::admit(rec.kind, Features(self.features), self.mode).and_then(|k| {
+                    let r = Request::parse(rec.kind, rec.body).map_err(DecodeError::code)?;
+                    let tail = r.tail().map_or(Span { at: body, len: 0 }, |t| Span {
+                        at: body + t.at,
+                        len: t.bytes.len(),
+                    });
+                    let order = engine::to_engine::<P::Deadline>(&r, tail, self.features)?;
+                    Ok((k.class, order))
+                });
+            (rec.kind, rec.seq, len, admitted)
         };
-        let len = 2 + u16::from_le_bytes([len[0], len[1]]) as usize;
-        if !(HEADER..=MAX_REQUEST).contains(&len) {
-            self.breached = true;
-            return (2, error(out, SEQ_NONE, KIND_NONE, rec::ERR_FRAMING));
-        }
-        let Some(request) = b.get(..len) else {
-            return (0, 0);
-        };
-        let (kind, seq) = (request[2], u16::from_le_bytes([request[3], request[4]]));
-        let body = Span {
-            at: bytes.start + HEADER,
-            len: len - HEADER,
+        let (class, order) = match admitted {
+            Ok(a) => a,
+            Err(code) => return (len, error(out, seq, kind, code)),
         };
         // With nothing behind the request the CRC goes behind it, so the
         // store needs the room.
         let followed = len < avail || bytes.start + len + 2 > REQUEST_BUFFER_LEN;
-        let record = self.request(kind, seq, body, followed, bus, out);
+        let record = self.request(kind, seq, class, order, followed, bus, out);
         (len, record)
     }
-}
 
-/// The exchange result (link sec 6.2) a terminal reports.
-fn exchange_result(t: &Terminal) -> ExchangeResult {
-    ExchangeResult {
-        outcome: t.outcome,
-        tick: t.tick,
-        frames: t.evidence.statuses,
-        garble: t.evidence.garble,
-        trailing: t.evidence.garble_after_last_frame,
-        laps: t.evidence.laps,
-    }
-}
-
-/// Answered at once whether or not the bus is busy (link sec 3.1); every
-/// other kind is a bus request.
-fn is_immediate(kind: u8) -> bool {
-    matches!(
-        kind,
-        rec::GET_INFO | rec::RAILS | rec::EDGE_DRAIN | rec::CAPTURE_RESET | rec::ADAPTER_PANIC
-    )
-}
-
-/// The INFO feature bit a kind needs (0 = none); `None` for an unassigned
-/// kind.
-fn feature_of(kind: u8) -> Option<u16> {
-    Some(match kind {
-        rec::GET_INFO | rec::SET_BUS | rec::OSC_EXCHANGE | rec::OSC_RESCUE | rec::OSC_DEADLINE => 0,
-        rec::RAILS => rec::FEATURE_RAILS,
-        rec::ADAPTER_IAP => rec::FEATURE_ADAPTER_IAP,
-        rec::TB_EXCHANGE => rec::FEATURE_TINYBOOT,
-        rec::WIRE_SEND..=rec::ADAPTER_PANIC => rec::FEATURE_INSTRUMENT,
-        _ => return None,
-    })
-}
-
-/// Whether the bus mode admits a kind (link sec 5): the osc kinds and the
-/// wire ops, which all start with a break, only in osc mode; TB_EXCHANGE
-/// only in tinyboot mode.
-fn mode_admits(mode: u8, kind: u8) -> bool {
-    if rec::OSC_KINDS.contains(&kind) || rec::WIRE_OPS.contains(&kind) {
-        mode == rec::MODE_OSC
-    } else if kind == rec::TB_EXCHANGE {
-        mode == rec::MODE_TINYBOOT
-    } else {
-        true
-    }
-}
-
-pub(super) fn invalid_code(r: InvalidReason) -> u8 {
-    match r {
-        InvalidReason::BadId => rec::ERR_BAD_ID,
-        InvalidReason::BadInst => rec::ERR_BAD_INST,
-        InvalidReason::BadPayload => rec::ERR_BAD_PAYLOAD,
-        InvalidReason::TooLong => rec::ERR_TOO_LONG,
-        InvalidReason::BadRate => rec::ERR_BAD_RATE,
-    }
-}
-
-/// A non-instrument request whose body parsed.
-enum Req {
-    Info,
-    Rails { state: u8, mask: u8 },
-    AdapterIap,
-    SetBus { mode: u8, bps: u32 },
-    Engine(Request),
-}
-
-/// Bytes of an OSC_EXCHANGE body ahead of the payload: `flags id inst
-/// window_us`.
-const EXCHANGE_FIELDS: usize = 7;
-/// Bytes of a TB_EXCHANGE body ahead of the data: `expect window_us cmd
-/// addr flags`.
-const TB_FIELDS: usize = 10;
-
-/// Parse a body exactly; `Err` carries the ERROR code. `body` is at `at` in
-/// the frame store, and a payload is named by where it is there.
-fn parse<D: Deadline>(kind: u8, body: &[u8], at: usize, features: u16) -> Result<Req, u8> {
-    const RAIL_BITS: u8 = 0b11;
-    let malformed = Err(rec::ERR_MALFORMED);
-    let tail = |fields: usize| Span {
-        at: at + fields,
-        len: body.len() - fields,
-    };
-    match (kind, body) {
-        (rec::GET_INFO, []) => Ok(Req::Info),
-        (rec::RAILS, &[state, mask]) if (state | mask) & !RAIL_BITS == 0 => {
-            Ok(Req::Rails { state, mask })
-        }
-        (rec::ADAPTER_IAP, []) => Ok(Req::AdapterIap),
-        (rec::SET_BUS, &[mode, b0, b1, b2, b3]) => match mode {
-            rec::MODE_TINYBOOT if features & rec::FEATURE_TINYBOOT == 0 => {
-                Err(rec::ERR_UNSUPPORTED)
-            }
-            rec::MODE_OSC | rec::MODE_TINYBOOT => Ok(Req::SetBus {
-                mode,
-                bps: u32::from_le_bytes([b0, b1, b2, b3]),
-            }),
-            _ => malformed,
-        },
-        (rec::OSC_EXCHANGE, &[flags, id, inst, w0, w1, w2, w3, ..]) => {
-            let window_us = u32::from_le_bytes([w0, w1, w2, w3]);
-            let stream_window_us = match flags {
-                rec::EXCHANGE_STREAM if window_fits::<D>(window_us) => Some(window_us),
-                0 if window_us == 0 => None,
-                _ => return malformed,
-            };
-            Ok(Req::Engine(Request::Exchange {
-                id: Id::new(id),
-                inst: Inst::from_byte(inst),
-                payload: tail(EXCHANGE_FIELDS),
-                stream_window_us,
-            }))
-        }
-        (rec::OSC_RESCUE, []) => Ok(Req::Engine(Request::Rescue)),
-        (rec::TB_EXCHANGE, &[expect, w0, w1, w2, w3, cmd, a0, a1, a2, flags, ..]) => {
-            let window_us = u32::from_le_bytes([w0, w1, w2, w3]);
-            let expect = match (expect, window_us) {
-                (rec::EXPECT_NONE, 0) => TbExpect::None,
-                (_, 0) => return malformed,
-                _ if !window_fits::<D>(window_us) => return malformed,
-                (rec::EXPECT_ONE, _) => TbExpect::One,
-                (rec::EXPECT_COLLECT, _) => TbExpect::Collect,
-                _ => return malformed,
-            };
-            Ok(Req::Engine(Request::TbExchange {
-                cmd,
-                addr: u32::from_le_bytes([a0, a1, a2, 0]),
-                flags,
-                data: tail(TB_FIELDS),
-                expect,
-                window_us,
-            }))
-        }
-        (rec::OSC_DEADLINE, &[u0, u1]) => Ok(Req::Engine(Request::SetResponseDeadline {
-            us: u16::from_le_bytes([u0, u1]),
-        })),
-        _ => malformed,
+    /// Answers a framing breach and ignores the stream until the next
+    /// session.
+    fn breach(&mut self, out: &mut [u8]) -> usize {
+        self.breached = true;
+        built(response::framing(out))
     }
 }
 
 /// Moves a payload down 2 bytes inside its own request, so the frame's CRC
 /// lands on the request's last two bytes and not on the request behind it.
-fn make_room<P: Providers>(req: Request, bus: &mut BusController<P>) -> Request {
+fn make_room<P: Providers>(
+    req: osc_bus_controller::engine::Request,
+    bus: &mut BusController<P>,
+) -> osc_bus_controller::engine::Request {
+    use osc_bus_controller::engine::Request;
     let down = |p: Span, bus: &mut BusController<P>| {
         bus.store(p.at - 2..p.end()).copy_within(2.., 0);
         Span {
@@ -493,104 +386,77 @@ fn make_room<P: Providers>(req: Request, bus: &mut BusController<P>) -> Request 
 }
 
 impl ProtocolServer {
-    fn take_active(&mut self) -> Active {
-        self.active.take().unwrap_or(Active {
-            seq: SEQ_NONE,
-            kind: KIND_NONE,
-        })
-    }
-
-    /// One complete request: `body` follows the header, and `followed`
-    /// tells whether more bytes follow the request. Returns the length of
-    /// the answer built in `out`, 0 when the answer comes later.
+    /// One admitted request whose body parsed: `followed` tells whether
+    /// more bytes follow the request. Returns the length of the answer
+    /// built in `out`, 0 when the answer comes later.
+    #[allow(clippy::too_many_arguments)]
     fn request<P: Providers>(
         &mut self,
         kind: u8,
         seq: u16,
-        body: Span,
+        class: Class,
+        order: Order,
         followed: bool,
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> usize {
-        let Some(need) = feature_of(kind) else {
-            return error(out, seq, kind, rec::ERR_UNKNOWN_KIND);
-        };
-        if self.features & need != need {
-            return error(out, seq, kind, rec::ERR_UNSUPPORTED);
+        if class == Class::Bus && bus.busy() {
+            return error(out, seq, kind, ErrorCode::Busy);
         }
-        if !mode_admits(self.mode, kind) {
-            return error(out, seq, kind, rec::ERR_WRONG_MODE);
-        }
-        if need == rec::FEATURE_INSTRUMENT {
-            let record = wire::handle(kind, seq, body, bus, out);
-            if record == 0 {
-                self.active = Some(Active { seq, kind });
-            }
-            return record;
-        }
-        let bytes = bus.store(body.at..body.end());
-        let req = match parse::<P::Deadline>(kind, bytes, body.at, self.features) {
-            Ok(req) => req,
-            Err(code) => return error(out, seq, kind, code),
-        };
-        if !is_immediate(kind) && bus.busy() {
-            return error(out, seq, kind, rec::ERR_BUSY);
-        }
-        match req {
-            Req::Info => {
+        match order {
+            Order::Info => {
                 let ticks_per_ms = P::Deadline::TICKS_PER_US as u64 * 1_000;
-                let info = Info {
-                    features: self.features,
-                    ticks_per_us: P::Deadline::TICKS_PER_US,
-                    max_request: MAX_REQUEST as u16,
-                    max_response: MAX_RESPONSE as u16,
-                    max_tb_payload: if self.features & rec::FEATURE_TINYBOOT != 0 {
-                        MAX_TB_PAYLOAD as u16
-                    } else {
-                        0
-                    },
-                    mode: self.mode,
-                    bps: bus.bps(),
-                    deadline_us: bus.response_deadline_us(),
-                    diag: rec::Diag {
-                        uptime_ms: (self.adapter.uptime_ticks / ticks_per_ms) as u32,
-                        ..self.adapter.diag
-                    },
+                let mut info = Info::default();
+                info.features = Features(self.features);
+                info.ticks_per_us = P::Deadline::TICKS_PER_US;
+                info.max_request = MAX_REQUEST as u16;
+                info.max_response = MAX_RESPONSE as u16;
+                info.max_tb_payload = if self.features & Features::TINYBOOT != 0 {
+                    MAX_TB_PAYLOAD as u16
+                } else {
+                    0
                 };
-                built(rec::done(out, seq, kind, |r| info.write(r)))
+                info.mode = self.mode;
+                info.bps = bus.bps();
+                info.deadline_us = bus.response_deadline_us();
+                info.diag = self.adapter.diag;
+                info.diag.uptime_ms = (self.adapter.uptime_ticks / ticks_per_ms) as u32;
+                built(response::done(out, seq, kind, &info))
             }
-            Req::Rails { state, mask } => {
+            Order::Rails { state, mask } => {
                 let a = &mut self.adapter;
                 let mask = mask & a.rails_present;
                 a.rails = (a.rails & !mask) | (state & mask);
                 a.rails_dirty |= mask != 0;
-                let rails = a.rails;
-                built(rec::done(out, seq, kind, |r| {
-                    *r.first_mut().ok_or(rec::Error::DoesNotFit)? = rails;
-                    Ok(1)
-                }))
+                let mut rails = RailState::default();
+                rails.0 = a.rails;
+                built(response::done(out, seq, kind, &rails))
             }
-            Req::AdapterIap => {
+            Order::AdapterIap => {
                 self.adapter.enter_loader = true;
-                built(rec::done(out, seq, kind, |_| Ok(0)))
+                built(response::done(out, seq, kind, &()))
             }
-            Req::SetBus { mode, bps } => {
-                let defined = match mode {
-                    rec::MODE_OSC => BaudRate::from_hz(bps).is_some(),
-                    _ => rec::TB_RATES.contains(&bps),
+            Order::SetBus { mode, bps } => {
+                let req = match engine::bus_baud(mode, bps) {
+                    Ok(req) => req,
+                    Err(code) => return error(out, seq, kind, code),
                 };
-                if !defined {
-                    return error(out, seq, kind, rec::ERR_BAD_RATE);
-                }
-                let record = self.submit(seq, kind, Request::BusBaud { bps }, bus, out);
+                let record = self.submit(seq, kind, req, bus, out);
                 if record == 0 {
                     self.mode = mode;
                 }
                 record
             }
-            Req::Engine(req) => {
+            Order::Engine(req) => {
                 let req = if followed { make_room(req, bus) } else { req };
                 self.submit(seq, kind, req, bus, out)
+            }
+            Order::Wire(op) => {
+                let record = wire::handle(op, kind, seq, bus, out);
+                if record == 0 {
+                    self.active = Some(Active { seq, kind });
+                }
+                record
             }
         }
     }
@@ -601,7 +467,7 @@ impl ProtocolServer {
         &mut self,
         seq: u16,
         kind: u8,
-        req: Request,
+        req: osc_bus_controller::engine::Request,
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> usize {
@@ -610,16 +476,16 @@ impl ProtocolServer {
                 self.active = Some(Active { seq, kind });
                 return 0;
             }
-            Err(SubmitError::Busy) => rec::ERR_BUSY,
-            Err(SubmitError::Invalid(r)) => invalid_code(r),
+            Err(SubmitError::Busy) => ErrorCode::Busy,
+            Err(SubmitError::Invalid(r)) => engine::invalid_code(r),
         };
         error(out, seq, kind, code)
     }
 }
 
 /// Builds an ERROR in `out` and returns its length.
-fn error(out: &mut [u8], seq: u16, kind: u8, code: u8) -> usize {
-    built(rec::error(out, seq, kind, code))
+fn error(out: &mut [u8], seq: u16, kind: u8, code: ErrorCode) -> usize {
+    built(response::error(out, seq, kind, code))
 }
 
 #[cfg(test)]
@@ -627,17 +493,27 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use osc_protocol::wire::{Opcode, ResultCode};
+    use osc_protocol::wire::{Id, Inst, Opcode, ResultCode};
+    use osc_servo_abi::baud::BaudRate;
 
     use super::*;
     use crate::testutil::server::Rig;
     use crate::testutil::server::{BOARD_RAILS, Resp, ping, req, rig, stream_arm};
-    use osc_adapter_link::record::*;
+    use osc_adapter_protocol::code::Outcome;
+    use osc_adapter_protocol::envelope::KIND_NONE;
+    use osc_adapter_protocol::kind::*;
+    use osc_adapter_protocol::result::{Exchange, RESET_WATCHDOG};
     use osc_bus_controller::engine::tb_framer::tb_crc;
     use osc_bus_controller::testutil::{FakeDeadline, WireOp, sealed_status};
 
     /// The adapter's chip features as the rig's server holds them.
-    const CHIP: u16 = FEATURE_RAILS | FEATURE_ADAPTER_IAP;
+    const CHIP: u16 = Features::RAILS | Features::ADAPTER_IAP;
+    const MODE_OSC: u8 = BusMode::Osc.as_byte();
+    const MODE_TINYBOOT: u8 = BusMode::Tinyboot.as_byte();
+    /// TB_EXCHANGE `expect` (adapter-protocol sec 8).
+    const EXPECT_NONE: u8 = 0;
+    const EXPECT_ONE: u8 = 1;
+    const EXPECT_COLLECT: u8 = 2;
 
     fn claims(r: &Rig) -> usize {
         r.wire
@@ -694,7 +570,7 @@ mod tests {
         }
         assert_eq!(
             sink.refused, 0,
-            "every request draws one DONE (link sec 3.2)"
+            "every request draws one DONE (adapter-protocol sec 3)"
         );
         let seqs: Vec<u16> = sink
             .records
@@ -750,26 +626,23 @@ mod tests {
             panic!("one DONE");
         };
         assert_eq!(*kind, GET_INFO);
+        assert_eq!(result.len(), Info::LEN);
         let info = Info::parse(result).expect("INFO result");
-        let instrument = if cfg!(feature = "bench") {
-            FEATURE_INSTRUMENT
+        let instrument = if cfg!(feature = "instrument") {
+            Features::INSTRUMENT
         } else {
             0
         };
-        assert_eq!(
-            info,
-            Info {
-                features: CHIP | instrument,
-                ticks_per_us: 1,
-                max_request: MAX_REQUEST as u16,
-                max_response: MAX_RESPONSE as u16,
-                max_tb_payload: 0,
-                mode: MODE_OSC,
-                bps: 1_000_000,
-                deadline_us: 1000,
-                diag: Diag::default(),
-            }
-        );
+        let mut want = Info::default();
+        want.features = Features(CHIP | instrument);
+        want.ticks_per_us = 1;
+        want.max_request = MAX_REQUEST as u16;
+        want.max_response = MAX_RESPONSE as u16;
+        want.mode = BusMode::Osc;
+        want.bps = 1_000_000;
+        want.deadline_us = 1000;
+        assert_eq!(info, want);
+        assert_eq!(info.version, 1, "adapter-protocol sec 4");
     }
 
     #[test]
@@ -780,10 +653,10 @@ mod tests {
         let [Resp::Done { result, .. }] = &r.take()[..] else {
             panic!("one DONE");
         };
-        let features = Info::parse(result).unwrap().features;
+        let features = Info::parse(result).unwrap().features.0;
         assert_eq!(
-            features & !FEATURE_INSTRUMENT,
-            CHIP | FEATURE_TINYBOOT,
+            features & !Features::INSTRUMENT,
+            CHIP | Features::TINYBOOT,
             "no bit 4+"
         );
     }
@@ -791,17 +664,15 @@ mod tests {
     #[test]
     fn info_carries_diag_and_live_uptime() {
         let mut r = rig();
-        let diag = Diag {
-            reset: RESET_IWDG,
-            phase: PHASE_PUMP,
-            crash_seq: 3,
-            cause: 5,
-            pc: 0x2a1c,
-            addr: 0x2000_4000,
-            hse_fail: 1,
-            resets: 4,
-            uptime_ms: 0,
-        };
+        let mut diag = Diag::default();
+        diag.reset = RESET_WATCHDOG;
+        diag.phase = 5;
+        diag.crash_seq = 3;
+        diag.cause = 5;
+        diag.pc = 0x2a1c;
+        diag.addr = 0x2000_4000;
+        diag.crystal_fail = 1;
+        diag.resets = 4;
         r.server.set_diag(diag);
         r.server.set_uptime_ticks(5_000_000_123);
         r.send(&req(GET_INFO, 0, &[]));
@@ -809,14 +680,8 @@ mod tests {
             panic!("one DONE");
         };
         let info = Info::parse(result).unwrap();
-        assert_eq!(
-            info.diag,
-            Diag {
-                uptime_ms: 5_000_000,
-                ..diag
-            },
-            "1 tick/us"
-        );
+        diag.uptime_ms = 5_000_000;
+        assert_eq!(info.diag, diag, "1 tick/us");
     }
 
     #[test]
@@ -860,8 +725,8 @@ mod tests {
             panic!("DONE");
         };
         assert_eq!((*seq, *kind), (0x1234, OSC_EXCHANGE));
-        let x = ExchangeResult::parse(result).expect("exchange result");
-        assert_eq!(x.outcome, osc_adapter_link::request::Outcome::Complete);
+        let x = Exchange::parse(result).expect("exchange result");
+        assert_eq!(x.outcome, Outcome::Complete);
         assert_eq!(x.frames, 1);
 
         // Retired: the next exchange is accepted.
@@ -895,8 +760,8 @@ mod tests {
         let Resp::Done { kind, result, .. } = &got[3] else {
             panic!("DONE");
         };
-        assert_eq!(*kind, OSC_EXCHANGE);
-        assert_eq!(ExchangeResult::parse(result).unwrap().frames, 3);
+        assert_eq!(*kind, OSC_STREAM);
+        assert_eq!(Exchange::parse(result).unwrap().frames, 3);
     }
 
     #[test]
@@ -910,33 +775,21 @@ mod tests {
             panic!("one DONE");
         };
         assert_eq!(
-            ExchangeResult::parse(result).unwrap().outcome,
-            osc_adapter_link::request::Outcome::Timeout { slot: 0 }
+            Exchange::parse(result).unwrap().outcome,
+            Outcome::Timeout { slot: 0 }
         );
     }
 
     #[test]
     fn exchange_body_checks() {
         let inst = Inst::instruction(Opcode::Ping, 0).as_byte();
-        let cases: [(&[u8], u8); 5] = [
+        let cases: [(&[u8], ErrorCode); 3] = [
             // Short of the fixed fields.
-            (&[0, 5, inst, 0, 0, 0], ERR_MALFORMED),
-            // A window without STREAM.
-            (&[0, 5, inst, 1, 0, 0, 0], ERR_MALFORMED),
-            // A reserved flag bit.
-            (&[0x02, 5, inst, 0, 0, 0, 0], ERR_MALFORMED),
-            (&[0, 0, inst, 0, 0, 0, 0], ERR_BAD_ID),
+            (&[5], ErrorCode::Malformed),
+            (&[0, inst], ErrorCode::BadId),
             (
-                &[
-                    0,
-                    5,
-                    Inst::status(ResultCode::Ok, false).as_byte(),
-                    0,
-                    0,
-                    0,
-                    0,
-                ],
-                ERR_BAD_INST,
+                &[5, Inst::status(ResultCode::Ok, false).as_byte()],
+                ErrorCode::BadInst,
             ),
         ];
         for (body, code) in cases {
@@ -960,19 +813,11 @@ mod tests {
         let mut r = rig();
         // A READ needs addr + count.
         let inst = Inst::instruction(Opcode::Read, 0).as_byte();
-        r.send(&req(OSC_EXCHANGE, 1, &[0, 5, inst, 0, 0, 0, 0, 1]));
-        let mut body = vec![
-            0,
-            5,
-            Inst::instruction(Opcode::Write, 0).as_byte(),
-            0,
-            0,
-            0,
-            0,
-        ];
+        r.send(&req(OSC_EXCHANGE, 1, &[5, inst, 1]));
+        let mut body = vec![5, Inst::instruction(Opcode::Write, 0).as_byte()];
         body.extend_from_slice(&[0; 300]);
         r.send(&req(OSC_EXCHANGE, 2, &body));
-        let codes: Vec<u8> = r
+        let codes: Vec<ErrorCode> = r
             .take()
             .iter()
             .map(|x| match x {
@@ -980,7 +825,7 @@ mod tests {
                 other => panic!("{other:?}"),
             })
             .collect();
-        assert_eq!(codes, [ERR_BAD_PAYLOAD, ERR_TOO_LONG]);
+        assert_eq!(codes, [ErrorCode::BadPayload, ErrorCode::TooLong]);
     }
 
     #[test]
@@ -994,15 +839,15 @@ mod tests {
         r.send(&stream_arm(4, max));
         let err = |seq, code| Resp::Error {
             seq,
-            kind: OSC_EXCHANGE,
+            kind: OSC_STREAM,
             code,
         };
         assert_eq!(
             r.take(),
             [
-                err(1, ERR_MALFORMED),
-                err(3, ERR_MALFORMED),
-                err(4, ERR_BUSY)
+                err(1, ErrorCode::Malformed),
+                err(3, ErrorCode::Malformed),
+                err(4, ErrorCode::Busy)
             ]
         );
         assert_eq!(claims(&r), 1, "only the fitting window reached the wire");
@@ -1029,7 +874,7 @@ mod tests {
         .map(|(seq, kind)| Resp::Error {
             seq,
             kind,
-            code: ERR_BUSY,
+            code: ErrorCode::Busy,
         })
         .collect();
         assert_eq!(got, want);
@@ -1080,20 +925,20 @@ mod tests {
     fn unknown_and_unsupported_kinds() {
         let mut r = rig();
         r.server = ProtocolServer::new(0, BOARD_RAILS);
-        for kind in [0x03, 0x11, 0x23, 0x31, 0x68, 0x7F, 0x80, 0xFF] {
+        for kind in [0x03, 0x11, 0x24, 0x31, 0x68, 0x7F, 0x80, 0xFF] {
             r.send(&req(kind, 1, &[]));
             assert_eq!(
                 r.take(),
                 [Resp::Error {
                     seq: 1,
                     kind,
-                    code: ERR_UNKNOWN_KIND
+                    code: ErrorCode::UnknownKind
                 }],
                 "kind {kind:#04x}"
             );
         }
         let mut unsupported = vec![RAILS, ADAPTER_IAP, TB_EXCHANGE];
-        if !cfg!(feature = "bench") {
+        if !cfg!(feature = "instrument") {
             unsupported.extend(WIRE_SEND..=ADAPTER_PANIC);
         }
         for kind in unsupported {
@@ -1104,7 +949,7 @@ mod tests {
                 [Resp::Error {
                     seq: 2,
                     kind,
-                    code: ERR_UNSUPPORTED
+                    code: ErrorCode::Unsupported
                 }],
                 "kind {kind:#04x}"
             );
@@ -1112,9 +957,9 @@ mod tests {
         assert!(r.wire.log().is_empty());
     }
 
-    #[cfg(not(feature = "bench"))]
+    #[cfg(not(feature = "instrument"))]
     #[test]
-    fn adapter_panic_is_unsupported_without_bench() {
+    fn adapter_panic_is_unsupported_without_instrument() {
         let mut r = rig();
         r.send(&req(ADAPTER_PANIC, 3, &[]));
         assert_eq!(
@@ -1122,7 +967,7 @@ mod tests {
             [Resp::Error {
                 seq: 3,
                 kind: ADAPTER_PANIC,
-                code: ERR_UNSUPPORTED
+                code: ErrorCode::Unsupported
             }]
         );
         r.send(&req(GET_INFO, 4, &[]));
@@ -1141,12 +986,12 @@ mod tests {
                 Resp::Error {
                     seq: 2,
                     kind: 0x40,
-                    code: ERR_UNKNOWN_KIND
+                    code: ErrorCode::UnknownKind
                 },
                 Resp::Error {
                     seq: 3,
                     kind: OSC_RESCUE,
-                    code: ERR_MALFORMED
+                    code: ErrorCode::Malformed
                 },
             ],
             "MALFORMED ahead of BUSY"
@@ -1155,16 +1000,17 @@ mod tests {
 
     #[test]
     fn malformed_bodies() {
-        let cases: [(u8, &[u8]); 9] = [
+        let cases: [(u8, &[u8]); 10] = [
             (GET_INFO, &[0]),
             (RAILS, &[1]),
             (RAILS, &[1, 1, 1]),
             (RAILS, &[0b100, 0b11]),
             (ADAPTER_IAP, &[0]),
             (SET_BUS, &[MODE_OSC, 0x20, 0xA1, 0x07]),
-            (SET_BUS, &[2, 0x20, 0xA1, 0x07, 0]),
             (OSC_RESCUE, &[0]),
             (OSC_DEADLINE, &[1, 2, 3]),
+            (OSC_STREAM, &[1, 0, 0, 0, 5]),
+            (OSC_STREAM, &[0, 0, 0, 0, 5, 0x10]),
         ];
         for (kind, body) in cases {
             let mut r = rig();
@@ -1174,7 +1020,7 @@ mod tests {
                 [Resp::Error {
                     seq: 7,
                     kind,
-                    code: ERR_MALFORMED
+                    code: ErrorCode::Malformed
                 }],
                 "kind {kind:#04x} body {body:?}"
             );
@@ -1211,12 +1057,12 @@ mod tests {
                 Resp::Error {
                     seq: 1,
                     kind: SET_BUS,
-                    code: ERR_BAD_RATE
+                    code: ErrorCode::BadRate
                 },
                 Resp::Error {
                     seq: 2,
                     kind: SET_BUS,
-                    code: ERR_UNSUPPORTED
+                    code: ErrorCode::Unsupported
                 },
             ]
         );
@@ -1246,11 +1092,8 @@ mod tests {
             panic!("one DONE");
         };
         assert_eq!((*seq, *kind), (0x0B, OSC_RESCUE));
-        let x = ExchangeResult::parse(result).unwrap();
-        assert_eq!(
-            (x.outcome, x.tick),
-            (osc_adapter_link::request::Outcome::Sent, 1_000)
-        );
+        let x = Exchange::parse(result).unwrap();
+        assert_eq!((x.outcome, x.tick), (Outcome::Sent, 1_000));
         assert_eq!(r.bus.bps(), 500_000, "rescued to 0.5M");
     }
 
@@ -1311,7 +1154,7 @@ mod tests {
             present: 0b01,
             boot: 0b00,
         };
-        r.server = ProtocolServer::new(FEATURE_RAILS, rails);
+        r.server = ProtocolServer::new(Features::RAILS, rails);
         r.send(&req(RAILS, 1, &[0b00, 0b00]));
         r.send(&req(RAILS, 2, &[0b10, 0b10]));
         r.send(&req(RAILS, 3, &[0b11, 0b11]));
@@ -1446,7 +1289,7 @@ mod tests {
         let inst = Inst::instruction(Opcode::Write, Inst::FLAG_NOREPLY);
         let mut payload = [0u8; 256];
         let n = osc_protocol::build::write(&mut payload, 0x0100, data).unwrap();
-        let mut body = vec![0, 5, inst.as_byte(), 0, 0, 0, 0];
+        let mut body = vec![5, inst.as_byte()];
         body.extend_from_slice(&payload[..n]);
         let mut frame = osc_protocol::buf::FrameBuf::<264>::new();
         frame.start(Id::new(5), inst);
@@ -1471,9 +1314,9 @@ mod tests {
         let mut r = rig();
         let (request, frame) = noreply_write(1, &[7; 250]);
         r.send(&request);
-        // `ID LEN INST` over the window's last three bytes, the CRC in the
-        // two bytes behind the request: no payload byte moved.
-        let start = HEADER + 4;
+        // `ID LEN INST` over the request's last seq byte and its `id inst`,
+        // the CRC in the two bytes behind the request: no payload byte moved.
+        let start = HEADER - 1;
         assert_eq!(r.store.in_flight(), Some(start..request.len() + 2));
         assert_eq!(sent(&r), [frame]);
     }
@@ -1491,7 +1334,7 @@ mod tests {
             // whole.
             assert_eq!(
                 r.store.in_flight(),
-                Some(HEADER + 2..request.len()),
+                Some(HEADER - 3..request.len()),
                 "len {len}"
             );
             assert_eq!(sent(&r), [frame], "len {len}");
@@ -1547,7 +1390,7 @@ mod tests {
             [Resp::Error {
                 seq: 1,
                 kind: GET_INFO,
-                code: ERR_MALFORMED
+                code: ErrorCode::Malformed
             }],
             "parsed as a request, not a breach"
         );
@@ -1569,7 +1412,7 @@ mod tests {
                 [Resp::Error {
                     seq: SEQ_NONE,
                     kind: KIND_NONE,
-                    code: ERR_FRAMING
+                    code: ErrorCode::Framing
                 }],
                 "len {len}"
             );
@@ -1582,6 +1425,58 @@ mod tests {
             r.send(&req(GET_INFO, 4, &[]));
             assert!(matches!(r.take()[..], [Resp::Done { seq: 4, .. }]));
         }
+    }
+
+    #[test]
+    fn a_request_on_the_reserved_seq_breaches_the_session() {
+        let mut r = rig();
+        let mut bytes = req(GET_INFO, SEQ_NONE, &[]);
+        bytes.extend_from_slice(&req(GET_INFO, 1, &[]));
+        r.send(&bytes);
+        assert_eq!(
+            r.take(),
+            [Resp::Error {
+                seq: SEQ_NONE,
+                kind: KIND_NONE,
+                code: ErrorCode::Framing
+            }]
+        );
+        r.send(&req(GET_INFO, 2, &[]));
+        assert!(r.take().is_empty(), "deaf until a new session");
+
+        r.reset_session();
+        r.send(&req(GET_INFO, 3, &[]));
+        assert!(matches!(r.take()[..], [Resp::Done { seq: 3, .. }]));
+    }
+
+    #[test]
+    fn a_bus_event_no_request_owns_sends_nothing() {
+        let mut r = rig();
+        r.bus
+            .submit(osc_bus_controller::engine::Request::Exchange {
+                id: Id::new(5),
+                inst: Inst::instruction(Opcode::Ping, 0),
+                payload: Span { at: 10, len: 0 },
+                stream_window_us: None,
+            })
+            .unwrap();
+        r.bus.on_tx_complete();
+        r.ring.frame(&sealed_status(5, ResultCode::Ok, &[7, 0, 1]));
+        r.pump();
+        assert!(r.take().is_empty(), "no FRAME or DONE on seq 0xFFFF");
+        assert!(!r.bus.busy());
+
+        r.send(&ping(1, 5));
+        r.bus.on_tx_complete();
+        r.ring.frame(&sealed_status(5, ResultCode::Ok, &[7, 0, 1]));
+        r.pump();
+        assert!(
+            matches!(
+                r.take()[..],
+                [Resp::Frame { seq: 1, .. }, Resp::Done { seq: 1, .. }]
+            ),
+            "a request's own events still flow"
+        );
     }
 
     #[test]
@@ -1686,7 +1581,7 @@ mod tests {
     }
     fn tb_rig() -> Rig {
         let mut r = rig();
-        r.server = ProtocolServer::new(CHIP | FEATURE_TINYBOOT, BOARD_RAILS);
+        r.server = ProtocolServer::new(CHIP | Features::TINYBOOT, BOARD_RAILS);
         r
     }
 
@@ -1733,7 +1628,7 @@ mod tests {
         Info::parse(result).unwrap()
     }
 
-    fn errors(r: &mut Rig) -> Vec<(u16, u8, u8)> {
+    fn errors(r: &mut Rig) -> Vec<(u16, u8, ErrorCode)> {
         r.take()
             .into_iter()
             .map(|x| match x {
@@ -1747,23 +1642,23 @@ mod tests {
     fn info_reports_the_mode_and_tb_payload() {
         let mut r = tb_rig();
         let i = info(&mut r);
-        assert_eq!(i.features & FEATURE_TINYBOOT, FEATURE_TINYBOOT);
+        assert!(i.features.has(Features::TINYBOOT));
         assert_eq!(
             (i.mode, i.max_tb_payload),
-            (MODE_OSC, MAX_TB_PAYLOAD as u16)
+            (BusMode::Osc, MAX_TB_PAYLOAD as u16)
         );
         to_tinyboot(&mut r, 115_200);
         let i = info(&mut r);
         assert_eq!(
             (i.mode, i.bps, i.max_tb_payload),
-            (MODE_TINYBOOT, 115_200, MAX_TB_PAYLOAD as u16)
+            (BusMode::Tinyboot, 115_200, MAX_TB_PAYLOAD as u16)
         );
 
         let mut r = rig();
         let i = info(&mut r);
         assert_eq!(
-            (i.features & FEATURE_TINYBOOT, i.max_tb_payload),
-            (0, 0),
+            (i.features.has(Features::TINYBOOT), i.max_tb_payload),
+            (false, 0),
             "no feature, no payload"
         );
     }
@@ -1791,9 +1686,12 @@ mod tests {
         plain.send(&set_bus(4, MODE_TINYBOOT, 115_200));
         assert_eq!(
             errors(&mut r),
-            [(2, SET_BUS, ERR_BAD_RATE), (3, SET_BUS, ERR_MALFORMED)]
+            [
+                (2, SET_BUS, ErrorCode::BadRate),
+                (3, SET_BUS, ErrorCode::Unsupported)
+            ]
         );
-        assert_eq!(errors(&mut plain), [(4, SET_BUS, ERR_UNSUPPORTED)]);
+        assert_eq!(errors(&mut plain), [(4, SET_BUS, ErrorCode::Unsupported)]);
         assert_eq!(r.baud.applied_raw(), [115_200], "refusals move nothing");
         assert!(plain.baud.applied_raw().is_empty());
     }
@@ -1803,8 +1701,8 @@ mod tests {
         let mut r = tb_rig();
         r.baud.refuse_raw();
         r.send(&set_bus(1, MODE_TINYBOOT, 115_200));
-        assert_eq!(errors(&mut r), [(1, SET_BUS, ERR_BAD_RATE)]);
-        assert_eq!(info(&mut r).mode, MODE_OSC, "the mode stays");
+        assert_eq!(errors(&mut r), [(1, SET_BUS, ErrorCode::BadRate)]);
+        assert_eq!(info(&mut r).mode, BusMode::Osc, "the mode stays");
     }
 
     #[test]
@@ -1813,8 +1711,8 @@ mod tests {
         to_tinyboot(&mut r, 115_200);
         // A tinyboot-only rate is no osc rate: the mode stays.
         r.send(&set_bus(1, MODE_OSC, 115_200));
-        assert_eq!(errors(&mut r), [(1, SET_BUS, ERR_BAD_RATE)]);
-        assert_eq!(info(&mut r).mode, MODE_TINYBOOT);
+        assert_eq!(errors(&mut r), [(1, SET_BUS, ErrorCode::BadRate)]);
+        assert_eq!(info(&mut r).mode, BusMode::Tinyboot);
 
         r.send(&set_bus(2, MODE_OSC, 1_000_000));
         r.pump();
@@ -1830,7 +1728,7 @@ mod tests {
         );
         assert_eq!(r.baud.applied(), [BaudRate::B1000000]);
         let i = info(&mut r);
-        assert_eq!((i.mode, i.bps), (MODE_OSC, 1_000_000));
+        assert_eq!((i.mode, i.bps), (BusMode::Osc, 1_000_000));
         r.send(&ping(3, 5));
         assert!(r.take().is_empty(), "osc kinds accepted again");
     }
@@ -1839,15 +1737,19 @@ mod tests {
     fn tinyboot_mode_refuses_osc_and_wire_kinds() {
         let mut r = tb_rig();
         to_tinyboot(&mut r, 115_200);
-        let mut kinds = vec![OSC_EXCHANGE, OSC_RESCUE, OSC_DEADLINE];
-        if cfg!(feature = "bench") {
+        let mut kinds = vec![OSC_EXCHANGE, OSC_RESCUE, OSC_DEADLINE, OSC_STREAM];
+        if cfg!(feature = "instrument") {
             kinds.extend(WIRE_SEND..=WIRE_BAUD);
         }
         for kind in kinds {
             r.send(&req(kind, 1, &[]));
-            assert_eq!(errors(&mut r), [(1, kind, ERR_WRONG_MODE)], "{kind:#04x}");
+            assert_eq!(
+                errors(&mut r),
+                [(1, kind, ErrorCode::WrongMode)],
+                "{kind:#04x}"
+            );
         }
-        if cfg!(feature = "bench") {
+        if cfg!(feature = "instrument") {
             r.send(&req(EDGE_DRAIN, 2, &[4]));
             assert!(
                 matches!(
@@ -1868,7 +1770,7 @@ mod tests {
     fn osc_mode_refuses_tb_exchange() {
         let mut r = tb_rig();
         r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));
-        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ERR_WRONG_MODE)]);
+        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ErrorCode::WrongMode)]);
         assert!(r.wire.log().is_empty());
     }
 
@@ -1878,28 +1780,32 @@ mod tests {
         let mut r = tb_rig();
         r.send(&ping(1, 5));
         r.send(&req(TB_EXCHANGE, 2, &[9]));
-        assert_eq!(errors(&mut r), [(2, TB_EXCHANGE, ERR_WRONG_MODE)]);
+        assert_eq!(errors(&mut r), [(2, TB_EXCHANGE, ErrorCode::WrongMode)]);
 
         // tinyboot mode, busy: a malformed OSC_RESCUE.
         let mut r = tb_rig();
         to_tinyboot(&mut r, 115_200);
         r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));
         r.send(&req(OSC_RESCUE, 2, &[1]));
-        assert_eq!(errors(&mut r), [(2, OSC_RESCUE, ERR_WRONG_MODE)]);
+        assert_eq!(errors(&mut r), [(2, OSC_RESCUE, ErrorCode::WrongMode)]);
     }
 
     #[test]
     fn unsupported_outranks_wrong_mode() {
         let mut r = rig();
         r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));
-        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ERR_UNSUPPORTED)]);
+        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ErrorCode::Unsupported)]);
 
-        if !cfg!(feature = "bench") {
+        if !cfg!(feature = "instrument") {
             let mut r = tb_rig();
             to_tinyboot(&mut r, 115_200);
             for kind in WIRE_SEND..=WIRE_BAUD {
                 r.send(&req(kind, 2, &[]));
-                assert_eq!(errors(&mut r), [(2, kind, ERR_UNSUPPORTED)], "{kind:#04x}");
+                assert_eq!(
+                    errors(&mut r),
+                    [(2, kind, ErrorCode::Unsupported)],
+                    "{kind:#04x}"
+                );
             }
         }
     }
@@ -1907,25 +1813,28 @@ mod tests {
     #[test]
     fn tb_exchange_body_rules() {
         let max = u32::MAX / 2 / <FakeDeadline>::TICKS_PER_US;
-        let cases: [(Vec<u8>, u8); 9] = [
+        let cases: [(Vec<u8>, ErrorCode); 9] = [
             // Short of the fixed fields.
             (
                 req(TB_EXCHANGE, 0, &[EXPECT_ONE, 0x88, 0x13, 0, 0, 3, 0, 4, 8]),
-                ERR_MALFORMED,
+                ErrorCode::Malformed,
             ),
-            (tb_req(0, 3, 5_000, &[1]), ERR_MALFORMED),
-            (tb_req(0, EXPECT_NONE, 1, &[1]), ERR_MALFORMED),
-            (tb_req(0, EXPECT_ONE, 0, &[1]), ERR_MALFORMED),
-            (tb_req(0, EXPECT_COLLECT, 0, &[1]), ERR_MALFORMED),
-            (tb_req(0, EXPECT_ONE, max + 1, &[1]), ERR_MALFORMED),
-            (tb_req(0, EXPECT_COLLECT, max + 1, &[1]), ERR_MALFORMED),
+            (tb_req(0, 3, 5_000, &[1]), ErrorCode::Malformed),
+            (tb_req(0, EXPECT_NONE, 1, &[1]), ErrorCode::Malformed),
+            (tb_req(0, EXPECT_ONE, 0, &[1]), ErrorCode::Malformed),
+            (tb_req(0, EXPECT_COLLECT, 0, &[1]), ErrorCode::Malformed),
+            (tb_req(0, EXPECT_ONE, max + 1, &[1]), ErrorCode::Malformed),
+            (
+                tb_req(0, EXPECT_COLLECT, max + 1, &[1]),
+                ErrorCode::Malformed,
+            ),
             (
                 tb_req(0, EXPECT_ONE, 5_000, &[0; MAX_TB_PAYLOAD + 1]),
-                ERR_TOO_LONG,
+                ErrorCode::TooLong,
             ),
             (
                 tb_req(0, EXPECT_NONE, 0, &[0; MAX_TB_PAYLOAD + 1]),
-                ERR_TOO_LONG,
+                ErrorCode::TooLong,
             ),
         ];
         for (record, code) in cases {
@@ -1947,6 +1856,25 @@ mod tests {
             r.send(&record);
             assert!(r.take().is_empty(), "accepted");
         }
+    }
+
+    #[test]
+    fn tb_window_past_the_tick_horizon_is_malformed_ahead_of_busy() {
+        let max = u32::MAX / 2 / <FakeDeadline>::TICKS_PER_US;
+        let mut r = tb_rig();
+        to_tinyboot(&mut r, 115_200);
+        r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));
+        r.send(&tb_req(2, EXPECT_ONE, max + 1, &[1]));
+        r.send(&tb_req(3, EXPECT_COLLECT, max + 1, &[1]));
+        r.send(&tb_req(4, EXPECT_ONE, max, &[1]));
+        assert_eq!(
+            errors(&mut r),
+            [
+                (2, TB_EXCHANGE, ErrorCode::Malformed),
+                (3, TB_EXCHANGE, ErrorCode::Malformed),
+                (4, TB_EXCHANGE, ErrorCode::Busy)
+            ]
+        );
     }
 
     #[test]
@@ -1978,11 +1906,8 @@ mod tests {
             panic!("DONE");
         };
         assert_eq!((*seq, *kind, got.len()), (0x42, TB_EXCHANGE, 2));
-        let x = ExchangeResult::parse(result).expect("exchange result");
-        assert_eq!(
-            (x.outcome, x.frames),
-            (osc_adapter_link::request::Outcome::Complete, 1)
-        );
+        let x = Exchange::parse(result).expect("exchange result");
+        assert_eq!((x.outcome, x.frames), (Outcome::Complete, 1));
     }
 
     #[test]
@@ -1991,8 +1916,8 @@ mod tests {
         to_tinyboot(&mut r, 115_200);
         r.reset_session();
         let i = info(&mut r);
-        assert_eq!((i.mode, i.bps), (MODE_OSC, 500_000));
+        assert_eq!((i.mode, i.bps), (BusMode::Osc, 500_000));
         r.send(&tb_req(1, EXPECT_ONE, 5_000, &[1]));
-        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ERR_WRONG_MODE)]);
+        assert_eq!(errors(&mut r), [(1, TB_EXCHANGE, ErrorCode::WrongMode)]);
     }
 }

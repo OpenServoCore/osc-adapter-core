@@ -7,7 +7,10 @@
 //! MS OS descriptors per VID, PID and bcdDevice. MS OS 2.0 rides the BOS so
 //! WinUSB binds without a driver install. macOS and Linux ignore it.
 
-use osc_adapter_link::usb::{PID, VID};
+use osc_adapter_protocol::usb::{
+    EP_IN, EP_OUT, INTERFACE, INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_STRING,
+    INTERFACE_SUBCLASS, PID, VID,
+};
 
 /// Endpoint 0 packet size, and the size of the provider's endpoint 0
 /// buffer.
@@ -60,12 +63,12 @@ fn config_desc(dst: &mut [u8], mps: usize, max_power: u8) -> usize {
         0,
         0x80,               // bus powered
         max_power,
-        // interface 0: osc-host, vendor class
-        9, 4, 0, 0, 2, 0xFF, 0x00, 0x00, 4,
+        // interface 0: the protocol's class triple (adapter-protocol sec 11)
+        9, 4, INTERFACE, 0, 2, INTERFACE_CLASS, INTERFACE_SUBCLASS, INTERFACE_PROTOCOL, 4,
         // EP1 OUT bulk
-        7, 5, 0x01, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
+        7, 5, EP_OUT, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
         // EP1 IN bulk
-        7, 5, 0x81, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
+        7, 5, EP_IN, 0x02, (mps & 0xFF) as u8, (mps >> 8) as u8, 0,
     ];
     dst[..32].copy_from_slice(&desc);
     32
@@ -117,7 +120,6 @@ pub(super) fn ms_os_desc(dst: &mut [u8]) -> usize {
 }
 
 const STR_MANUFACTURER: &str = "OpenServoCore";
-const STR_INTERFACE: &str = "osc-host";
 
 /// The longest serial number [`Identity`] takes, in bytes.
 pub const SERIAL_MAX: usize = 16;
@@ -217,7 +219,7 @@ impl Control {
                     1 => self.utf16_string(STR_MANUFACTURER.as_bytes()),
                     2 => self.utf16_string(self.product.as_bytes()),
                     3 => self.serial_string(),
-                    4 => self.utf16_string(STR_INTERFACE.as_bytes()),
+                    4 => self.utf16_string(INTERFACE_STRING.as_bytes()),
                     _ => return None,
                 };
                 self.stage[0] = n as u8;

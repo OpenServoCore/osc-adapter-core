@@ -6,7 +6,7 @@
 //! Depends on the foundation row and on the bus engine of
 //! `osc-bus-controller` only; sans-io, alloc-free, no statics -
 //! multi-instance by construction. The protocol server turns the requests and
-//! records of `osc-adapter-link` into engine commands and back. The pipe is
+//! records of `osc-adapter-protocol` into engine commands and back. The pipe is
 //! the USB device that carries those records, and the LED shows the pipe's
 //! activity.
 //!

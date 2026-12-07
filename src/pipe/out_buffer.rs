@@ -152,7 +152,7 @@ impl OutBuffer {
         // frame, whose CRC may reach past `tail`. Behind `tail` instead, the
         // writes would creep up the buffer by a packet each until none fits
         // before the end and the base is under the frame, so immediate
-        // requests would wait for the bus (link sec 3.1).
+        // requests would wait for the bus (adapter-protocol sec 3).
         let mut end = self.tail;
         if len == 0
             && let Some(h) = &self.held

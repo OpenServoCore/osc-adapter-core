@@ -10,8 +10,8 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::vec::Vec;
 
-use osc_adapter_link::record::HEADER;
-use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
+use osc_adapter_protocol::envelope::HEADER;
+use osc_adapter_protocol::usb::OPEN_SESSION;
 use osc_bus_controller::testutil::{FakeStore, overlaps};
 
 use crate::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
@@ -203,7 +203,7 @@ impl<const HS: bool> FakeEndpoints<HS> {
         }
         let opens = match event {
             UsbEvent::BusReset => true,
-            UsbEvent::Setup(p) => p[..2] == [0x41, USB_REQ_OPEN_SESSION],
+            UsbEvent::Setup(p) => p[..2] == [0x41, OPEN_SESSION],
             _ => false,
         };
         if opens {
@@ -611,7 +611,6 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
 /// Protocol-server rig: the production server over the engine on the fakes.
 pub mod server {
     use std::ops::Range;
-    use std::vec;
     use std::vec::Vec;
 
     use osc_protocol::build;
@@ -619,9 +618,8 @@ pub mod server {
     use osc_servo_abi::baud::BaudRate;
 
     use crate::server::{MAX_RESPONSE, ProtocolServer, Rails, RecordSink};
-    use osc_adapter_link::record::{
-        DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
-    };
+    use osc_adapter_protocol::code::{ErrorCode, Features};
+    use osc_adapter_protocol::kind::{DONE, ERROR, FRAME, OSC_EXCHANGE, OSC_STREAM};
     use osc_bus_controller::engine::BusController;
 
     use osc_bus_controller::testutil::{
@@ -658,7 +656,7 @@ pub mod server {
     pub enum Resp {
         Frame { seq: u16, slot: u8, bytes: Vec<u8> },
         Done { seq: u16, kind: u8, result: Vec<u8> },
-        Error { seq: u16, kind: u8, code: u8 },
+        Error { seq: u16, kind: u8, code: ErrorCode },
     }
 
     impl Resp {
@@ -683,7 +681,7 @@ pub mod server {
                     Resp::Error {
                         seq,
                         kind: r[5],
-                        code: r[6],
+                        code: ErrorCode::from_byte(r[6]),
                     }
                 }
                 other => panic!("response kind {other:#04x}"),
@@ -775,7 +773,7 @@ pub mod server {
             BaudRate::B1000000,
         );
         Rig {
-            server: ProtocolServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP, BOARD_RAILS),
+            server: ProtocolServer::new(Features::RAILS | Features::ADAPTER_IAP, BOARD_RAILS),
             pending: 0..0,
             store,
             bus,
@@ -799,20 +797,16 @@ pub mod server {
 
     pub fn ping(seq: u16, id: u8) -> Vec<u8> {
         let inst = Inst::instruction(Opcode::Ping, 0);
-        req(OSC_EXCHANGE, seq, &[0, id, inst.as_byte(), 0, 0, 0, 0])
+        req(OSC_EXCHANGE, seq, &[id, inst.as_byte()])
     }
 
-    /// A STREAM exchange to servo 5 arming a burst with a WRITE.
+    /// An OSC_STREAM to servo 5 arming a burst with a WRITE.
     pub fn stream_arm(seq: u16, window_us: u32) -> Vec<u8> {
         let mut p = [0u8; 8];
         let n = build::write(&mut p, 0x0192, &[2, 0]).unwrap();
-        let mut body = vec![
-            EXCHANGE_STREAM,
-            5,
-            Inst::instruction(Opcode::Write, 0).as_byte(),
-        ];
-        body.extend_from_slice(&window_us.to_le_bytes());
+        let mut body = window_us.to_le_bytes().to_vec();
+        body.extend_from_slice(&[5, Inst::instruction(Opcode::Write, 0).as_byte()]);
         body.extend_from_slice(&p[..n]);
-        req(OSC_EXCHANGE, seq, &body)
+        req(OSC_STREAM, seq, &body)
     }
 }

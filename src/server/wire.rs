@@ -1,8 +1,12 @@
-//! The link's instrument kinds (link sec 9): raw wire ops, edge-capture
-//! drains and the panic request, served off the engine's side door. A same-shaped stub without
-//! `bench`, so the server carries no cfg.
+//! The instrument kinds (adapter-protocol sec 9): raw wire ops, edge-capture
+//! drains and the panic request, served off the engine's side door. A
+//! same-shaped stub without `instrument`, so the server carries no cfg.
 
-use osc_adapter_link::record;
+use osc_adapter_protocol::code::ErrorCode;
+use osc_adapter_protocol::kind;
+use osc_adapter_protocol::request::Request;
+use osc_adapter_protocol::response;
+use osc_adapter_protocol::result::{EdgeLists, Released};
 
 use osc_bus_controller::engine::shape::InvalidReason;
 use osc_bus_controller::engine::{BusController, Span, SubmitError};
@@ -10,7 +14,9 @@ use osc_bus_controller::traits::{EdgeCapture, Providers};
 
 use super::{DRAIN_MAX, built};
 
-enum Op {
+/// A parsed instrument request. The bytes an op sends are named by where
+/// they are in the frame store.
+pub(super) enum Op {
     Send(Span),
     Burst(Span),
     Pulse(u16),
@@ -25,30 +31,22 @@ enum Op {
     Panic,
 }
 
-/// `body` is at `at` in the frame store, and the bytes an op sends are
-/// named by where they are there.
-fn parse(kind: u8, body: &[u8], at: usize) -> Option<Op> {
-    let all = Span {
-        at,
-        len: body.len(),
-    };
-    Some(match (kind, body) {
-        (record::WIRE_SEND, _) => Op::Send(all),
-        (record::WIRE_BURST, _) => Op::Burst(all),
-        (record::WIRE_PULSE, &[u0, u1]) => Op::Pulse(u16::from_le_bytes([u0, u1])),
-        (record::WIRE_TRAIN, &[g0, g1, breaks, ..]) => Op::Train {
-            gap_us: u16::from_le_bytes([g0, g1]),
+/// The op of an instrument request whose variable end is at `tail`.
+pub(super) fn op(r: &Request<'_>, tail: Span) -> Result<Op, ErrorCode> {
+    Ok(match *r {
+        Request::WireSend { .. } => Op::Send(tail),
+        Request::WireBurst { .. } => Op::Burst(tail),
+        Request::WirePulse { us } => Op::Pulse(us),
+        Request::WireTrain { gap_us, breaks, .. } => Op::Train {
+            gap_us,
             breaks,
-            announce: Span {
-                at: at + 3,
-                len: body.len() - 3,
-            },
+            announce: tail,
         },
-        (record::WIRE_BAUD, &[b0, b1, b2, b3]) => Op::Baud(u32::from_le_bytes([b0, b1, b2, b3])),
-        (record::EDGE_DRAIN, &[max]) => Op::Drain(max),
-        (record::CAPTURE_RESET, []) => Op::Reset,
-        (record::ADAPTER_PANIC, []) => Op::Panic,
-        _ => return None,
+        Request::WireBaud { bps } => Op::Baud(bps),
+        Request::EdgeDrain { max } => Op::Drain(max),
+        Request::CaptureReset => Op::Reset,
+        Request::AdapterPanic => Op::Panic,
+        _ => return Err(ErrorCode::UnknownKind),
     })
 }
 
@@ -56,15 +54,12 @@ fn parse(kind: u8, body: &[u8], at: usize) -> Option<Op> {
 /// `out`, 0 when it started a wire op, whose DONE the server owes at
 /// `WireDone`.
 pub(super) fn handle<P: Providers>(
+    op: Op,
     kind: u8,
     seq: u16,
-    body: Span,
     bus: &mut BusController<P>,
     out: &mut [u8],
 ) -> usize {
-    let Some(op) = parse(kind, bus.store(body.at..body.end()), body.at) else {
-        return built(record::error(out, seq, kind, record::ERR_MALFORMED));
-    };
     let res = match op {
         Op::Drain(max) => {
             let max = (max as usize).min(DRAIN_MAX);
@@ -77,15 +72,16 @@ pub(super) fn handle<P: Providers>(
             // way - a rise shipped a batch ahead of its fall.
             bus.edges().drain_rises(&mut rises, max);
             bus.edges().drain_falls(&mut falls, max);
-            let overflow = bus.edges().overflow();
-            let now = bus.now();
-            return built(record::done(out, seq, kind, |r| {
-                record::write_edges(r, overflow, now, &falls, &rises)
-            }));
+            let mut edges = EdgeLists::default();
+            edges.overflow = bus.edges().overflow();
+            edges.now = bus.now();
+            edges.falls = &falls;
+            edges.rises = &rises;
+            return built(response::done(out, seq, kind, &edges));
         }
         Op::Reset => {
             bus.edges().reset();
-            return built(record::done(out, seq, kind, |_| Ok(0)));
+            return built(response::done(out, seq, kind, &()));
         }
         Op::Panic => {
             // The compiler cannot see the zero, so the division stays and
@@ -108,12 +104,24 @@ pub(super) fn handle<P: Providers>(
     };
     let code = match res {
         Ok(()) => return 0,
-        Err(SubmitError::Busy) => record::ERR_BUSY,
-        Err(SubmitError::Invalid(InvalidReason::TooLong)) => record::ERR_TOO_LONG,
-        Err(SubmitError::Invalid(InvalidReason::BadRate)) => record::ERR_BAD_RATE,
-        Err(SubmitError::Invalid(_)) => record::ERR_MALFORMED,
+        Err(SubmitError::Busy) => ErrorCode::Busy,
+        // Every rate WIRE_BAUD refuses, the floor included, is BAD_RATE.
+        Err(SubmitError::Invalid(_)) if kind == kind::WIRE_BAUD => ErrorCode::BadRate,
+        Err(SubmitError::Invalid(InvalidReason::TooLong)) => ErrorCode::TooLong,
+        Err(SubmitError::Invalid(InvalidReason::BadRate)) => ErrorCode::BadRate,
+        Err(SubmitError::Invalid(_)) => ErrorCode::Malformed,
     };
-    built(record::error(out, seq, kind, code))
+    built(response::error(out, seq, kind, code))
+}
+
+/// The DONE of a wire op the engine finished at `tick`.
+pub(super) fn released(out: &mut [u8], seq: u16, kind: u8, tick: u32) -> usize {
+    if kind == kind::WIRE_BAUD {
+        return built(response::done(out, seq, kind, &()));
+    }
+    let mut r = Released::default();
+    r.tick = tick;
+    built(response::done(out, seq, kind, &r))
 }
 
 #[cfg(test)]
@@ -121,13 +129,15 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    use osc_adapter_link::record::*;
+    use osc_adapter_protocol::code::ErrorCode;
+    use osc_adapter_protocol::envelope::{HEADER, KIND_NONE, SEQ_NONE};
+    use osc_adapter_protocol::kind::*;
 
     use crate::server::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
     use crate::testutil::server::{Resp, ping, req, rig};
     use osc_bus_controller::testutil::WireOp;
 
-    fn error(seq: u16, kind: u8, code: u8) -> Resp {
+    fn error(seq: u16, kind: u8, code: ErrorCode) -> Resp {
         Resp::Error { seq, kind, code }
     }
 
@@ -168,7 +178,7 @@ mod tests {
         let mut r = rig();
         r.send(&ping(1, 5));
         r.send(&req(WIRE_SEND, 2, &[0x55]));
-        assert_eq!(r.take(), [error(2, WIRE_SEND, ERR_BUSY)]);
+        assert_eq!(r.take(), [error(2, WIRE_SEND, ErrorCode::Busy)]);
 
         let mut r = rig();
         r.send(&req(WIRE_SEND, 2, &[0x55]));
@@ -177,8 +187,8 @@ mod tests {
         assert_eq!(
             r.take(),
             [
-                error(1, OSC_EXCHANGE, ERR_BUSY),
-                error(3, WIRE_BAUD, ERR_MALFORMED)
+                error(1, OSC_EXCHANGE, ErrorCode::Busy),
+                error(3, WIRE_BAUD, ErrorCode::Malformed)
             ],
             "an unparsable body answers MALFORMED ahead of BUSY"
         );
@@ -196,7 +206,7 @@ mod tests {
     fn adapter_panic_with_a_body_is_malformed() {
         let mut r = rig();
         r.send(&req(ADAPTER_PANIC, 2, &[0]));
-        assert_eq!(r.take(), [error(2, ADAPTER_PANIC, ERR_MALFORMED)]);
+        assert_eq!(r.take(), [error(2, ADAPTER_PANIC, ErrorCode::Malformed)]);
     }
 
     #[test]
@@ -247,7 +257,7 @@ mod tests {
             r.send(&req(kind, 9, body));
             assert_eq!(
                 r.take(),
-                [error(9, kind, ERR_MALFORMED)],
+                [error(9, kind, ErrorCode::Malformed)],
                 "kind {kind:#04x} body {body:?}"
             );
             assert!(r.wire.log().is_empty(), "nothing reached the wire");
@@ -273,7 +283,7 @@ mod tests {
 
         let mut r = rig();
         r.send(&burst_request(126, 4));
-        assert_eq!(r.take(), [error(SEQ_NONE, KIND_NONE, ERR_FRAMING)]);
+        assert_eq!(r.take(), [error(SEQ_NONE, KIND_NONE, ErrorCode::Framing)]);
         assert!(r.wire.log().is_empty(), "nothing reached the wire");
     }
 
@@ -419,10 +429,25 @@ mod tests {
     }
 
     #[test]
+    fn wire_baud_below_the_floor_is_a_bad_rate() {
+        let mut r = rig();
+        r.send(&req(WIRE_BAUD, 9, &9_599u32.to_le_bytes()));
+        r.send(&req(WIRE_BAUD, 10, &0u32.to_le_bytes()));
+        assert_eq!(
+            r.take(),
+            [
+                error(9, WIRE_BAUD, ErrorCode::BadRate),
+                error(10, WIRE_BAUD, ErrorCode::BadRate)
+            ]
+        );
+        assert!(r.baud.applied_raw().is_empty(), "the rate in force stays");
+    }
+
+    #[test]
     fn wire_baud_to_a_rate_the_adapter_cannot_produce_is_a_bad_rate() {
         let mut r = rig();
         r.baud.refuse_raw();
         r.send(&req(WIRE_BAUD, 9, &115_200u32.to_le_bytes()));
-        assert_eq!(r.take(), [error(9, WIRE_BAUD, ERR_BAD_RATE)]);
+        assert_eq!(r.take(), [error(9, WIRE_BAUD, ErrorCode::BadRate)]);
     }
 }
