@@ -19,6 +19,7 @@
 //! (driver-pattern sec 5.1). The engine's own provider traits are in
 //! `osc_bus_controller::traits`.
 #![no_std]
+#![warn(missing_docs, missing_debug_implementations)]
 
 #[cfg(test)]
 extern crate std;

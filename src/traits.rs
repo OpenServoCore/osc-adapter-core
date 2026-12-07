@@ -17,11 +17,21 @@ pub enum UsbEvent {
     /// A SETUP packet arrived on endpoint 0. It carries the packet's 8 bytes.
     Setup([u8; 8]),
     /// The IN packet armed on endpoint `ep` went out.
-    InComplete { ep: u8 },
+    InComplete {
+        /// The endpoint number.
+        ep: u8,
+    },
     /// An OUT packet of `len` bytes arrived on endpoint `ep`. `toggle_ok` is
     /// false for a packet on the wrong data toggle, which is a host retry of
     /// a packet already taken.
-    OutComplete { ep: u8, len: usize, toggle_ok: bool },
+    OutComplete {
+        /// The endpoint number.
+        ep: u8,
+        /// The packet's length in bytes.
+        len: usize,
+        /// The packet carried the data toggle expected.
+        toggle_ok: bool,
+    },
 }
 
 /// The USB device controller as the pipe driver uses it: endpoint 0 for
@@ -193,7 +203,9 @@ pub trait Endpoints {
 /// Two-state level of a digital line.
 #[derive(Copy, Clone, PartialEq, Eq, Debug)]
 pub enum Level {
+    /// The low level.
     Low,
+    /// The high level.
     High,
 }
 
@@ -210,5 +222,6 @@ impl Level {
 /// Drives one digital output. The provider binds one instance to one pin,
 /// and the caller knows which level is active.
 pub trait DigitalOut {
+    /// Drives the pin to `level`.
     fn set(&mut self, level: Level);
 }
