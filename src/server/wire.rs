@@ -123,8 +123,8 @@ mod tests {
 
     use osc_adapter_link::record::*;
 
-    use crate::link::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
-    use crate::testutil::link::{Resp, ping, req, rig};
+    use crate::server::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
+    use crate::testutil::server::{Resp, ping, req, rig};
     use osc_bus_controller::testutil::WireOp;
 
     fn error(seq: u16, kind: u8, code: u8) -> Resp {

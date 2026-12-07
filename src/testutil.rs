@@ -1,4 +1,4 @@
-//! Recording fake endpoints and the link-server rig, over the engine's fake
+//! Recording fake endpoints and the protocol-server rig, over the engine's fake
 //! providers from `osc_bus_controller::testutil` (the drivers-crate mock
 //! spirit: cloneable `Rc` state companions, one clone moved into the
 //! driver).
@@ -14,8 +14,8 @@ use osc_adapter_link::record::HEADER;
 use osc_adapter_link::usb::USB_REQ_OPEN_SESSION;
 use osc_bus_controller::testutil::{FakeStore, overlaps};
 
-use crate::link::MAX_REQUEST;
 use crate::pipe::{IN_QUEUE_LEN, REQUEST_BUFFER_LEN};
+use crate::server::MAX_REQUEST;
 use crate::traits::{self, UsbEvent};
 
 /// One call the pipe made on its endpoints.
@@ -608,8 +608,8 @@ impl<const HS: bool> traits::Endpoints for FakeEndpoints<HS> {
     }
 }
 
-/// Link-server rig: the production server over the engine on the fakes.
-pub mod link {
+/// Protocol-server rig: the production server over the engine on the fakes.
+pub mod server {
     use std::ops::Range;
     use std::vec;
     use std::vec::Vec;
@@ -618,7 +618,7 @@ pub mod link {
     use osc_protocol::wire::{Inst, Opcode};
     use osc_servo_abi::baud::BaudRate;
 
-    use crate::link::{LinkServer, MAX_RESPONSE, Rails, RecordSink};
+    use crate::server::{MAX_RESPONSE, ProtocolServer, Rails, RecordSink};
     use osc_adapter_link::record::{
         DONE, ERROR, EXCHANGE_STREAM, FEATURE_ADAPTER_IAP, FEATURE_RAILS, FRAME, OSC_EXCHANGE,
     };
@@ -692,7 +692,7 @@ pub mod link {
     }
 
     pub struct Rig {
-        pub server: LinkServer,
+        pub server: ProtocolServer,
         /// Where the bytes sent and not yet taken are in the store: the
         /// start of a request.
         pub pending: Range<usize>,
@@ -775,7 +775,7 @@ pub mod link {
             BaudRate::B1000000,
         );
         Rig {
-            server: LinkServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP, BOARD_RAILS),
+            server: ProtocolServer::new(FEATURE_RAILS | FEATURE_ADAPTER_IAP, BOARD_RAILS),
             pending: 0..0,
             store,
             bus,

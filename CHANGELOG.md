@@ -4,14 +4,14 @@
 
 The first release.
 
-- The link server, which parses request records from the USB pipe, drives the bus engine of `osc-bus-controller` and writes the response records, with sessions, the osc and tinyboot bus modes and the adapter requests (INFO, rails, the hand-off to the IAP loader).
-- The link server keeps each adapter request it answers until the chip takes it. When RAILS and ADAPTER_IAP come in one delivery, the chip applies the rails and then enters the loader.
-- The USB pipe over an `Endpoints` interface. It is a high-speed vendor device with MS OS 2.0 descriptors, and it keeps the sessions and the IN queue. The link server builds each response record in a slot of the queue. A request is taken only once the queue has a slot for its answer, so a packet of many requests is answered in full. The endpoint sends each IN packet straight from the queue's storage, and it writes each OUT packet into a request buffer where the link server parses the requests. The pipe writes no packet over a frame still on the wire.
+- The protocol server, which parses request records from the USB pipe, drives the bus engine of `osc-bus-controller` and writes the response records, with sessions, the osc and tinyboot bus modes and the adapter requests (INFO, rails, the hand-off to the IAP loader).
+- The protocol server keeps each adapter request it answers until the chip takes it. When RAILS and ADAPTER_IAP come in one delivery, the chip applies the rails and then enters the loader.
+- The USB pipe over an `Endpoints` interface. It is a high-speed vendor device with MS OS 2.0 descriptors, and it keeps the sessions and the IN queue. The protocol server builds each response record in a slot of the queue. A request is taken only once the queue has a slot for its answer, so a packet of many requests is answered in full. The endpoint sends each IN packet straight from the queue's storage, and it writes each OUT packet into a request buffer where the protocol server parses the requests. The pipe writes no packet over a frame still on the wire.
 - CLEAR_FEATURE(ENDPOINT_HALT) on a bulk endpoint puts its data toggle back to DATA0 in the endpoint's register as well as in the pipe.
 - SET_CONFIGURATION(0) closes the bulk pair and ends the session, as a bus reset does. A later SET_CONFIGURATION(1) opens the pair on DATA0.
 - A host-to-device control request with a nonzero wLength is stalled before it acts, since no request of the pipe has an OUT data stage.
 - The activity LED, which lights for a short stretch on each USB packet in either direction.
-- The board supplies its USB power draw (`Identity::max_power_ma`, bMaxPower), its serial number as bytes (`Identity::serial`) and its target rails with their state at boot (`Rails`, passed to `LinkServer::new`). A rail the board lacks reads 0 in a RAILS result and is never turned on.
+- The board supplies its USB power draw (`Identity::max_power_ma`, bMaxPower), its serial number as bytes (`Identity::serial`) and its target rails with their state at boot (`Rails`, passed to `ProtocolServer::new`). A rail the board lacks reads 0 in a RAILS result and is never turned on.
 - `Endpoints::HIGH_SPEED_CAPABLE`, `Endpoints::PACKET_ALIGN` and `Endpoints::set_address` describe the controller, and the `Endpoints` docs list what a port's USB controller has to provide.
 - A refused SET_BUS or WIRE_BAUD rate is answered with `BAD_RATE`, and the rate in force stays.
 - The IN queue is a `dma_buffers::queue::Queue`. `RecordSink::record` takes a closure that builds one record in the room the queue reserves.

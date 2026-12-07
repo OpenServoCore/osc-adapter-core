@@ -1,9 +1,12 @@
-//! The chip-agnostic link server: pipe bytes in, engine commands down,
-//! engine events up, records out. Sans-io: the chip (or a test) offers
+//! The protocol server: the chip-agnostic server that bridges pipe records
+//! (`osc_adapter_link::record`) to the engine, and the adapter's own size
+//! limits, which INFO reports (link sec 4.1). Pipe bytes in, engine commands
+//! down, engine events up, records out. Sans-io: the chip (or a test) offers
 //! `on_pipe` where the bytes the carrier received and not yet taken are in
 //! the engine's frame store, and the server builds records in the slots of
 //! a [`RecordSink`]; nothing here knows about USB. A bus request's frame is
 //! sent from the bytes of the request itself.
+//! Depends on `engine`; the engine never depends on this.
 
 use core::ops::Range;
 
@@ -19,13 +22,28 @@ use osc_bus_controller::engine::{
 };
 use osc_bus_controller::traits::{Deadline, Providers};
 
-use crate::records::{MAX_REQUEST, MAX_RESPONSE, REQUEST_BUFFER_LEN, RecordSink};
+use crate::records::REQUEST_BUFFER_LEN;
 
-use super::{built, wire};
+#[cfg_attr(not(feature = "bench"), path = "wire_stub.rs")]
+mod wire;
+
+pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
+pub use osc_bus_controller::traits::DRAIN_MAX;
+// A tinyboot FRAME at the largest data fits a response.
+const _: () = assert!(HEADER + 1 + 6 + MAX_TB_PAYLOAD <= MAX_RESPONSE);
+/// Largest WIRE_BURST frame train: a whole request less its header.
+pub const WIRE_BURST_STREAM_MAX: usize = MAX_REQUEST - HEADER;
+
+/// Returns the length of a record built in a sink's room, or 0, which
+/// queues nothing, for a record that did not fit. Every record fits in
+/// [`MAX_RESPONSE`] bytes, so the 0 does not occur.
+fn built(record: Result<&[u8], rec::Error>) -> usize {
+    record.map_or(0, <[u8]>::len)
+}
 
 /// An adapter-level action a request asked for: nothing the engine serves,
 /// everything the chip must. The server queues it (answering on the pipe);
-/// the chip drains via [`LinkServer::take_adapter_request`] and acts.
+/// the chip drains via [`ProtocolServer::take_adapter_request`] and acts.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AdapterRequest {
     /// Flush the pipe, disarm the resident bootloader's arm flag, reset.
@@ -67,7 +85,7 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
-pub struct LinkServer {
+pub struct ProtocolServer {
     /// A framing breach (link sec 3.3) left the stream without a resync
     /// point: every pipe byte is ignored until the next session.
     breached: bool,
@@ -78,7 +96,7 @@ pub struct LinkServer {
     adapter: AdapterState,
 }
 
-impl LinkServer {
+impl ProtocolServer {
     /// `features`: what the chip has (`FEATURE_RAILS`, `FEATURE_ADAPTER_IAP`,
     /// `FEATURE_TINYBOOT`).
     /// The server adds `FEATURE_INSTRUMENT` when it serves the instrument
@@ -474,7 +492,7 @@ fn make_room<P: Providers>(req: Request, bus: &mut BusController<P>) -> Request 
     }
 }
 
-impl LinkServer {
+impl ProtocolServer {
     fn take_active(&mut self) -> Active {
         self.active.take().unwrap_or(Active {
             seq: SEQ_NONE,
@@ -612,8 +630,8 @@ mod tests {
     use osc_protocol::wire::{Opcode, ResultCode};
 
     use super::*;
-    use crate::testutil::link::Rig;
-    use crate::testutil::link::{BOARD_RAILS, Resp, ping, req, rig, stream_arm};
+    use crate::testutil::server::Rig;
+    use crate::testutil::server::{BOARD_RAILS, Resp, ping, req, rig, stream_arm};
     use osc_adapter_link::record::*;
     use osc_bus_controller::engine::tb_framer::tb_crc;
     use osc_bus_controller::testutil::{FakeDeadline, WireOp, sealed_status};
@@ -757,7 +775,7 @@ mod tests {
     #[test]
     fn features_the_server_cannot_serve_are_not_reported() {
         let mut r = rig();
-        r.server = LinkServer::new(0xFFFF, BOARD_RAILS);
+        r.server = ProtocolServer::new(0xFFFF, BOARD_RAILS);
         r.send(&req(GET_INFO, 0, &[]));
         let [Resp::Done { result, .. }] = &r.take()[..] else {
             panic!("one DONE");
@@ -1061,7 +1079,7 @@ mod tests {
     #[test]
     fn unknown_and_unsupported_kinds() {
         let mut r = rig();
-        r.server = LinkServer::new(0, BOARD_RAILS);
+        r.server = ProtocolServer::new(0, BOARD_RAILS);
         for kind in [0x03, 0x11, 0x23, 0x31, 0x68, 0x7F, 0x80, 0xFF] {
             r.send(&req(kind, 1, &[]));
             assert_eq!(
@@ -1293,7 +1311,7 @@ mod tests {
             present: 0b01,
             boot: 0b00,
         };
-        r.server = LinkServer::new(FEATURE_RAILS, rails);
+        r.server = ProtocolServer::new(FEATURE_RAILS, rails);
         r.send(&req(RAILS, 1, &[0b00, 0b00]));
         r.send(&req(RAILS, 2, &[0b10, 0b10]));
         r.send(&req(RAILS, 3, &[0b11, 0b11]));
@@ -1668,7 +1686,7 @@ mod tests {
     }
     fn tb_rig() -> Rig {
         let mut r = rig();
-        r.server = LinkServer::new(CHIP | FEATURE_TINYBOOT, BOARD_RAILS);
+        r.server = ProtocolServer::new(CHIP | FEATURE_TINYBOOT, BOARD_RAILS);
         r
     }
 

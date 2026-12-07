@@ -4,9 +4,9 @@
 [![License: MIT OR Apache-2.0](https://img.shields.io/badge/license-MIT%20OR%20Apache--2.0-blue)](#license)
 [![Rust 1.92+](https://img.shields.io/badge/rust-1.92%2B-orange)](Cargo.toml)
 
-osc-adapter-core is the chip-independent part of the OSC USB adapter firmware. It holds the link server, the USB device and the activity LED.
+osc-adapter-core is the chip-independent part of the OSC USB adapter firmware. It holds the protocol server, the USB device and the activity LED.
 
-The OSC USB adapter connects a PC to a bus of [OpenServoCore](https://github.com/OpenServoCore) smart servos. It runs on a WCH-LinkE debug probe with the [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter-ch32) firmware. A client on the PC sends it requests over USB, and the adapter runs them on the servo bus and sends back the replies. This crate holds everything in that firmware that does not depend on the chip. Its link server turns the records of [osc-adapter-link](https://github.com/OpenServoCore/osc-adapter-link) into commands for the bus engine of [osc-bus-controller](https://github.com/OpenServoCore/osc-bus-controller) and turns the engine's events back into records. Its USB pipe carries those records. A port to a new chip writes only the drivers for that chip.
+The OSC USB adapter connects a PC to a bus of [OpenServoCore](https://github.com/OpenServoCore) smart servos. It runs on a WCH-LinkE debug probe with the [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter-ch32) firmware. A client on the PC sends it requests over USB, and the adapter runs them on the servo bus and sends back the replies. This crate holds everything in that firmware that does not depend on the chip. Its protocol server turns the records of [osc-adapter-link](https://github.com/OpenServoCore/osc-adapter-link) into commands for the bus engine of [osc-bus-controller](https://github.com/OpenServoCore/osc-bus-controller) and turns the engine's events back into records. Its USB pipe carries those records. A port to a new chip writes only the drivers for that chip.
 
 ## Highlights
 
@@ -26,10 +26,10 @@ osc-adapter-link = { git = "https://github.com/OpenServoCore/osc-adapter-link", 
 osc-bus-controller = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main" }
 ```
 
-A port implements `Endpoints` of `osc_adapter_core::traits` for its USB device controller. It implements `DigitalOut` of the same module for the LED and the rail pins. It also implements the five provider traits of the bus engine (the receive ring, a deadline timer, the transmitter, the UART rate and the frame store), which [osc-bus-controller](https://github.com/OpenServoCore/osc-bus-controller) describes. The main loop of the port then moves bytes between the USB pipe, the link server and the engine. The main loop below leaves out the LED (`osc_adapter_core::led::Led`) and the loader hand-off:
+A port implements `Endpoints` of `osc_adapter_core::traits` for its USB device controller. It implements `DigitalOut` of the same module for the LED and the rail pins. It also implements the five provider traits of the bus engine (the receive ring, a deadline timer, the transmitter, the UART rate and the frame store), which [osc-bus-controller](https://github.com/OpenServoCore/osc-bus-controller) describes. The main loop of the port then moves bytes between the USB pipe, the protocol server and the engine. The main loop below leaves out the LED (`osc_adapter_core::led::Led`) and the loader hand-off:
 
 ```rust
-use osc_adapter_core::link::{AdapterRequest, LinkServer, Rails};
+use osc_adapter_core::server::{AdapterRequest, ProtocolServer, Rails};
 use osc_adapter_core::pipe::{Identity, Pipe};
 use osc_adapter_core::traits::Endpoints;
 use osc_adapter_link::record::{FEATURE_RAILS, FEATURE_TINYBOOT};
@@ -41,7 +41,7 @@ fn serve<E: Endpoints, P: Providers>(endpoints: E, bus: &mut BusController<P>, s
     let mut pipe = Pipe::new(endpoints, &identity);
     // The adapter serves the rails request and servos in their tinyboot bootloader.
     // Rail bit 0 is 3V3 and bit 1 is 5V. This board has a 3V3 rail, off at boot.
-    let mut server = LinkServer::new(FEATURE_RAILS | FEATURE_TINYBOOT, Rails { present: 0b01, boot: 0 });
+    let mut server = ProtocolServer::new(FEATURE_RAILS | FEATURE_TINYBOOT, Rails { present: 0b01, boot: 0 });
     // A port masks the engine's interrupts around every call that takes `bus`.
     // This sketch leaves that out (see Concepts).
     loop {
@@ -76,20 +76,20 @@ The main loop of [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter
 
 ## Concepts
 
-**One buffer for requests and frames.** The request buffer the USB OUT endpoint writes into is the same memory as the bus engine's `FrameStore`. The link server parses each request where the endpoint wrote it, and the engine sends the bus frame from those bytes. A port binds both providers to that one buffer. `BusController::held` tells the pipe which bytes the engine still sends from, and the pipe writes no packet over them.
+**One buffer for requests and frames.** The request buffer the USB OUT endpoint writes into is the same memory as the bus engine's `FrameStore`. The protocol server parses each request where the endpoint wrote it, and the engine sends the bus frame from those bytes. A port binds both providers to that one buffer. `BusController::held` tells the pipe which bytes the engine still sends from, and the pipe writes no packet over them.
 
 **What the USB controller must do.** The pipe keeps the data toggles and the sessions in software and expects a controller that moves packets by DMA. While the pipe handles an event, the controller answers the host with NAK on that endpoint. The `Endpoints` docs list every requirement. One of them is about packets the controller refuses, and a port to a new controller has to check it on its hardware.
 
-**Sessions.** A bus reset, `SET_CONFIGURATION` or the link's open-session request starts a new session. `Pipe::take_new_session` reports it once, and the main loop calls `LinkServer::reset_session`, which cancels the bus request still running.
+**Sessions.** A bus reset, `SET_CONFIGURATION` or the link's open-session request starts a new session. `Pipe::take_new_session` reports it once, and the main loop calls `ProtocolServer::reset_session`, which cancels the bus request still running.
 
-**Adapter requests.** The link server answers two requests itself. They are the request for the power rails (RAILS) and the request for the adapter's own update loader (ADAPTER_IAP). The link server hands the action to the chip through `take_adapter_request`. The chip drives the rail pins, or flushes the pipe and enters its loader. The features passed to `LinkServer::new` are what INFO reports, so a board leaves out what it does not have.
+**Adapter requests.** The protocol server answers two requests itself. They are the request for the power rails (RAILS) and the request for the adapter's own update loader (ADAPTER_IAP). The protocol server hands the action to the chip through `take_adapter_request`. The chip drives the rail pins, or flushes the pipe and enters its loader. The features passed to `ProtocolServer::new` are what INFO reports, so a board leaves out what it does not have.
 
 **Interrupts.** The bus engine also runs in the chip's interrupts. Thus the port makes sure that the main loop and those interrupts never use it at the same time. osc-adapter-ch32 masks them during every main-loop call that takes the engine.
 
 ## Further reading
 
 - The API docs, built with `cargo doc --open` from a project that depends on the crate. The `Endpoints` docs hold the full USB controller contract.
-- [The link specification](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md): every request the link server answers, and the USB carrier the pipe implements.
+- [The link specification](https://github.com/OpenServoCore/osc-adapter-link/blob/main/docs/osc-adapter-link.md): every request the protocol server answers, and the USB carrier the pipe implements.
 - [osc-bus-controller](https://github.com/OpenServoCore/osc-bus-controller): the bus engine and its provider traits.
 - [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter-ch32): the port to the CH32V305 on a WCH-LinkE.
 
