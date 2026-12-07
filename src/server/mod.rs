@@ -40,8 +40,6 @@ pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
 pub const DRAIN_MAX: usize = 64;
 // A tinyboot FRAME at the largest data fits a response.
 const _: () = assert!(HEADER + 1 + 6 + MAX_TB_PAYLOAD <= MAX_RESPONSE);
-/// Largest WIRE_BURST frame train: a whole request less its header.
-pub const WIRE_BURST_STREAM_MAX: usize = MAX_REQUEST - HEADER;
 
 /// Returns the length of a record built in a sink's room, or 0, which
 /// queues nothing, for a record that did not fit. Every record fits in

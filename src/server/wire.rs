@@ -138,7 +138,7 @@ mod tests {
     use osc_bus_controller::engine::Span;
 
     use crate::records::{MAX_RESPONSE, REQUEST_BUFFER_LEN};
-    use crate::server::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
+    use crate::server::{DRAIN_MAX, MAX_REQUEST};
     use crate::testutil::server::{Resp, ping, req, rig};
     use osc_bus_controller::testutil::WireOp;
 
@@ -280,7 +280,7 @@ mod tests {
 
     #[test]
     fn wire_burst_takes_a_full_request_and_no_more() {
-        assert_eq!(WIRE_BURST_STREAM_MAX, 507);
+        assert_eq!(MAX_REQUEST - HEADER, 507, "the largest frame train");
         let mut r = rig();
         r.send(&burst_request(168, 3));
         assert!(r.take().is_empty(), "accepted: no reply until TC");
