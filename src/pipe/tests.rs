@@ -71,7 +71,17 @@ fn step(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, event: UsbEvent) -> Vec
 /// A whole control read: the SETUP, then an IN per chunk, then the status
 /// OUT. Returns the data stage as the host reassembles it.
 fn control_read(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, setup: UsbEvent) -> Vec<u8> {
-    let mut data = Vec::new();
+    control_read_packets(p, ep, setup).concat()
+}
+
+/// [`control_read`], returning the data stage packet by packet, a
+/// zero-length packet included.
+fn control_read_packets(
+    p: &mut Pipe<FakeEndpoints>,
+    ep: &FakeEndpoints,
+    setup: UsbEvent,
+) -> Vec<Vec<u8>> {
+    let mut packets = Vec::new();
     let mut ops = step(p, ep, setup);
     loop {
         let mut sent = None;
@@ -81,13 +91,13 @@ fn control_read(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints, setup: UsbEvent
                 EpOp::Ep0ExpectStatus => {
                     let ops = step(p, ep, EP0_OUT);
                     assert_eq!(ops, [EpOp::Ep0OutNak, EpOp::Finish(EP0_OUT)]);
-                    return data;
+                    return packets;
                 }
                 EpOp::Ep0Stall => panic!("stalled"),
                 _ => {}
             }
         }
-        data.extend_from_slice(&sent.expect("a chunk or the status stage"));
+        packets.push(sent.expect("a chunk or the status stage"));
         ops = step(p, ep, EP0_IN);
     }
 }
@@ -236,6 +246,45 @@ fn a_descriptor_is_cut_to_the_requested_length() {
     assert_eq!(cut, whole[..100]);
     let one = control_read(&mut p, &ep, setup(0xC0, 0x20, 0, 7, 64));
     assert_eq!(one, whole[..64], "a cut on a packet edge sends no zlp");
+}
+
+/// A data stage shorter than wLength that ends on a full packet ends with a
+/// zero-length packet (USB 2.0 sec 8.5.3.2): a 64-byte string descriptor,
+/// read with the wLength hosts use for strings.
+#[test]
+fn a_descriptor_ending_on_a_full_packet_ends_with_a_zlp() {
+    for (product, len) in [
+        ("osc-adapter-for-my-own-board-v1", 64),
+        (
+            "osc-adapter-for-my-own-board-v1-osc-adapter-for-my-own-board-v2",
+            128,
+        ),
+    ] {
+        let ep = FakeEndpoints::new(true);
+        let identity = Identity {
+            product,
+            serial: &UID,
+            max_power_ma: 100,
+        };
+        let mut p = Pipe::new(ep.clone(), &identity);
+        step(&mut p, &ep, UsbEvent::BusReset);
+        let lens = |packets: Vec<Vec<u8>>| packets.iter().map(Vec::len).collect::<Vec<_>>();
+        let mut want = vec![64; len / 64];
+        assert_eq!(
+            lens(control_read_packets(
+                &mut p,
+                &ep,
+                get_descriptor(3, 2, len as u16)
+            )),
+            want,
+            "the whole wLength: no zlp"
+        );
+        want.push(0);
+        assert_eq!(
+            lens(control_read_packets(&mut p, &ep, get_descriptor(3, 2, 255))),
+            want
+        );
+    }
 }
 
 #[test]
