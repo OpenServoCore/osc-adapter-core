@@ -26,3 +26,4 @@ osc-servo-abi        = { git = "https://github.com/OpenServoCore/osc-servo-abi",
 
 [dev-dependencies]
 osc-bus-controller   = { git = "https://github.com/OpenServoCore/osc-bus-controller", branch = "main", features = ["test-util"] }
+tinyboot-protocol    = "0.5"

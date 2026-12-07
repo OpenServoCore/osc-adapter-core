@@ -8,8 +8,7 @@ use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::response;
 use osc_adapter_protocol::result::{EdgeLists, Released};
 
-use osc_bus_controller::engine::shape::InvalidReason;
-use osc_bus_controller::engine::{BusController, Span, SubmitError};
+use osc_bus_controller::engine::{BusController, InvalidReason, Span, SubmitError};
 use osc_bus_controller::traits::{EdgeCapture, Providers};
 
 use super::{DRAIN_MAX, built};
