@@ -8,7 +8,9 @@ use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::result::Exchange;
 
 use osc_bus_controller::command::{Outcome as EngineOutcome, TbExpect};
-use osc_bus_controller::engine::{InvalidReason, Span, StagedCommand, Terminal, window_fits};
+use osc_bus_controller::engine::{
+    DEFAULT_FLASH_STALL_US, InvalidReason, Span, StagedCommand, Terminal, window_fits,
+};
 use osc_bus_controller::traits::Deadline;
 use osc_protocol::wire::{Id, Inst};
 use osc_servo_abi::baud::BaudRate;
@@ -65,7 +67,10 @@ pub(super) fn to_engine<D: Deadline>(
             })
         }
         Request::OscRescue => Order::Engine(StagedCommand::Rescue),
-        Request::OscDeadline { us } => Order::Engine(StagedCommand::SetResponseDeadline { us }),
+        Request::OscDeadline { us } => Order::Engine(StagedCommand::SetResponseDeadline {
+            us,
+            flash_stall_us: DEFAULT_FLASH_STALL_US,
+        }),
         Request::TbExchange {
             expect,
             cmd,
