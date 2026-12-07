@@ -19,7 +19,13 @@ use osc_adapter_protocol::result::{BusState, Diag, Info, RailState};
 use osc_adapter_protocol::{DecodeError, EncodeError};
 
 use osc_bus_controller::engine::{BusController, Event, MAX_TB_PAYLOAD, Span, SubmitError};
-use osc_bus_controller::traits::{Deadline, Providers};
+use osc_bus_controller::traits::Deadline;
+// With the instrument requests the server needs the engine's instrument
+// providers.
+#[cfg(feature = "instrument")]
+use osc_bus_controller::traits::InstrumentProviders as ServerProviders;
+#[cfg(not(feature = "instrument"))]
+use osc_bus_controller::traits::Providers as ServerProviders;
 
 use crate::records::REQUEST_BUFFER_LEN;
 
@@ -30,7 +36,9 @@ mod wire;
 use engine::Order;
 
 pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
-pub use osc_bus_controller::traits::DRAIN_MAX;
+/// Per-polarity entry cap on one edge drain: the result stays inside the
+/// largest response.
+pub const DRAIN_MAX: usize = 64;
 // A tinyboot FRAME at the largest data fits a response.
 const _: () = assert!(HEADER + 1 + 6 + MAX_TB_PAYLOAD <= MAX_RESPONSE);
 /// Largest WIRE_BURST frame train: a whole request less its header.
@@ -164,7 +172,7 @@ impl ProtocolServer {
     /// holds.
     /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
     /// state are the bus's, not the session's, and persist.
-    pub fn reset_session<P: Providers>(&mut self, bus: &mut BusController<P>) {
+    pub fn reset_session<P: ServerProviders>(&mut self, bus: &mut BusController<P>) {
         self.breached = false;
         self.active = None;
         self.mode = BusMode::Osc;
@@ -185,7 +193,7 @@ impl ProtocolServer {
     /// A bus request's frame is sent from the request's own bytes, with its
     /// CRC in the two bytes behind the request when nothing follows it in
     /// `bytes`. [`BusController::held`] names the bytes the bus still sends from.
-    pub fn on_pipe<P: Providers>(
+    pub fn on_pipe<P: ServerProviders>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
@@ -215,7 +223,11 @@ impl ProtocolServer {
 
     /// Drain engine events into records while `sink` has room. Call freely
     /// (idle loop, after ISR wakes, after `on_pipe`).
-    pub fn pump<P: Providers>(&mut self, bus: &mut BusController<P>, sink: &mut impl RecordSink) {
+    pub fn pump<P: ServerProviders>(
+        &mut self,
+        bus: &mut BusController<P>,
+        sink: &mut impl RecordSink,
+    ) {
         let mut idle = false;
         while !idle && sink.record(|out| self.pump_one(bus, out, &mut idle)) {}
     }
@@ -225,7 +237,7 @@ impl ProtocolServer {
     /// builds nothing (adapter-protocol sec 3), and neither does a reply
     /// whose payload the receive ring overran before the copy: the exchange
     /// result counts it in `laps`.
-    fn pump_one<P: Providers>(
+    fn pump_one<P: ServerProviders>(
         &mut self,
         bus: &mut BusController<P>,
         out: &mut [u8],
@@ -300,7 +312,7 @@ impl ProtocolServer {
     /// Serves the request at the front of `bytes` if it is whole. Returns
     /// the bytes it took, 0 while the request is not whole, and the length
     /// of the record built in `out`, 0 for none.
-    fn take<P: Providers>(
+    fn take<P: ServerProviders>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
@@ -357,7 +369,7 @@ impl ProtocolServer {
 
 /// Moves a payload down 2 bytes inside its own request, so the frame's CRC
 /// lands on the request's last two bytes and not on the request behind it.
-fn make_room<P: Providers>(
+fn make_room<P: ServerProviders>(
     req: osc_bus_controller::engine::Request,
     bus: &mut BusController<P>,
 ) -> Result<osc_bus_controller::engine::Request, SubmitError> {
@@ -405,7 +417,7 @@ impl ProtocolServer {
     /// more bytes follow the request. Returns the length of the answer
     /// built in `out`, 0 when the answer comes later.
     #[allow(clippy::too_many_arguments)]
-    fn request<P: Providers>(
+    fn request<P: ServerProviders>(
         &mut self,
         kind: u8,
         seq: u16,
@@ -485,7 +497,7 @@ impl ProtocolServer {
 
     /// Returns the length of the ERROR built in `out`, 0 when the engine
     /// took the command.
-    fn submit<P: Providers>(
+    fn submit<P: ServerProviders>(
         &mut self,
         seq: u16,
         kind: u8,
