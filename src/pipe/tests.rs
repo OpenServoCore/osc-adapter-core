@@ -989,6 +989,20 @@ fn a_burst_ending_on_a_full_packet_is_closed_by_a_zlp() {
 }
 
 #[test]
+fn send_packet_sends_only_a_packet_that_is_due() {
+    let (mut p, ep) = enumerated(true);
+    assert!(!p.send_packet(), "nothing queued");
+    queue(&mut p, &[0xA5; 10]);
+    assert!(p.send_packet());
+    assert!(!p.send_packet(), "the endpoint is busy");
+    assert_eq!(
+        ep.in_packets(),
+        [(vec![0xA5; 10], false)],
+        "one packet armed"
+    );
+}
+
+#[test]
 fn a_zlp_is_owed_only_once_the_queue_is_drained() {
     for (hs, mps) in SPEEDS {
         let (mut p, ep) = enumerated(hs);
@@ -1606,7 +1620,9 @@ fn the_bus_sees_every_frame_requested_whatever_the_packets() {
                         serve(&mut p, &mut r);
                     }
                     60..70 => r.server.pump(&mut r.bus, &mut p.sink()),
-                    70..80 if p.can_send() => p.send_packet(),
+                    70..80 if p.can_send() => {
+                        p.send_packet();
+                    }
                     80..90 if ep.in_armed() => host_takes(&mut p, &ep),
                     // Phases of a slow bus, where a frame stays on the wire
                     // while packets keep coming.

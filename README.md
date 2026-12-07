@@ -59,9 +59,7 @@ fn serve<E: Endpoints, P: Providers>(endpoints: E, bus: &mut BusController<P>, s
             let _ = (v3v3, v5);
         }
         server.pump(bus, &mut pipe.sink());
-        if pipe.can_send() {
-            pipe.send_packet();
-        }
+        pipe.send_packet();
     }
 }
 ```
