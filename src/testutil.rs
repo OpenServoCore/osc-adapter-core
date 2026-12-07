@@ -726,7 +726,7 @@ pub mod server {
             }
             self.store.write(end, bytes);
             end += bytes.len();
-            let taken = on_pipe(&mut self.server, start..end, &mut self.bus, &mut self.sink);
+            let (taken, _) = on_pipe(&mut self.server, start..end, &mut self.bus, &mut self.sink);
             self.pending = start + taken..end;
         }
 
@@ -757,12 +757,12 @@ pub mod server {
         bytes: Range<usize>,
         bus: &mut BusController<TestProviders>,
         sink: &mut impl RecordSink,
-    ) -> usize {
+    ) -> (usize, Option<Range<usize>>) {
         #[cfg(feature = "instrument")]
-        let taken = server.on_pipe_instrumented(bytes, bus, sink);
+        let served = server.on_pipe_instrumented(bytes, bus, sink);
         #[cfg(not(feature = "instrument"))]
-        let taken = server.on_pipe(bytes, bus, sink);
-        taken
+        let served = server.on_pipe(bytes, bus, sink);
+        served
     }
 
     /// A server with the chip adapter's features (rails, adapter IAP).
