@@ -2,7 +2,7 @@
 //! parsed request to the order the server acts on, a terminal to the
 //! exchange result, an engine refusal to an ERROR code.
 
-use osc_adapter_protocol::bus::TB_RATES;
+use osc_adapter_protocol::bus::{OSC_RATES, TB_RATES};
 use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Features, Outcome};
 use osc_adapter_protocol::request::Request;
 use osc_adapter_protocol::result::Exchange;
@@ -13,7 +13,6 @@ use osc_bus_controller::engine::{
 };
 use osc_bus_controller::traits::Deadline;
 use osc_protocol::wire::{Id, Inst};
-use osc_servo_abi::baud::BaudRate;
 
 use super::{Active, wire};
 
@@ -103,7 +102,7 @@ pub(super) fn to_engine<D: Deadline>(
 /// does not define (adapter-protocol sec 6).
 pub(super) fn bus_baud(mode: BusMode, bps: u32) -> Result<StagedCommand, ErrorCode> {
     let defined = match mode {
-        BusMode::Osc => BaudRate::from_hz(bps).is_some(),
+        BusMode::Osc => OSC_RATES.contains(&bps),
         _ => TB_RATES.contains(&bps),
     };
     if defined {
