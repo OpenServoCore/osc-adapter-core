@@ -21,14 +21,10 @@ use osc_adapter_protocol::{DecodeError, EncodeError};
 use osc_bus_controller::engine::{
     BusController, Event, MAX_TB_PAYLOAD, Span, StagedCommand, SubmitError,
 };
-use osc_bus_controller::traits::{Deadline, FrameStore};
-use osc_protocol::wire::Opcode;
-// With the instrument requests the server needs the engine's instrument
-// providers.
 #[cfg(feature = "instrument")]
-use osc_bus_controller::traits::InstrumentProviders as ServerProviders;
-#[cfg(not(feature = "instrument"))]
-use osc_bus_controller::traits::Providers as ServerProviders;
+use osc_bus_controller::traits::InstrumentProviders;
+use osc_bus_controller::traits::{Deadline, FrameStore, Providers};
+use osc_protocol::wire::Opcode;
 
 use crate::records::REQUEST_BUFFER_LEN;
 
@@ -134,20 +130,14 @@ pub struct ProtocolServer {
 impl ProtocolServer {
     /// `features`: what the chip has (`Features::RAILS`,
     /// `Features::ADAPTER_IAP`, `Features::TINYBOOT`).
-    /// The server adds `Features::INSTRUMENT` when it serves the instrument
-    /// kinds and drops any bit it has no handler for. `rails` is the board's
-    /// rails and their state at boot, which RAILS reports until a request
-    /// changes it.
+    /// The server drops any bit it has no handler for. INFO reports
+    /// `Features::INSTRUMENT` when the server is driven through
+    /// `on_pipe_instrumented`. `rails` is the board's rails and their state
+    /// at boot, which RAILS reports until a request changes it.
     pub fn new(features: u16, rails: Rails) -> Self {
-        let instrument = if cfg!(feature = "instrument") {
-            Features::INSTRUMENT
-        } else {
-            0
-        };
         Self {
             ended: false,
-            features: features & (Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT)
-                | instrument,
+            features: features & (Features::RAILS | Features::ADAPTER_IAP | Features::TINYBOOT),
             mode: BusMode::Osc,
             active: None,
             adapter: AdapterState {
@@ -197,7 +187,7 @@ impl ProtocolServer {
     /// holds.
     /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
     /// state are the bus's, not the session's, and persist.
-    pub fn reset_session<P: ServerProviders>(&mut self, bus: &mut BusController<P>) {
+    pub fn reset_session<P: Providers>(&mut self, bus: &mut BusController<P>) {
         self.ended = false;
         self.active = None;
         self.mode = BusMode::Osc;
@@ -244,10 +234,6 @@ impl ProtocolServer {
     /// #     type Baud = FakeBaud;
     /// #     type Store = HalfStore;
     /// # }
-    /// # #[cfg(feature = "instrument")]
-    /// # impl osc_bus_controller::traits::InstrumentProviders for Port {
-    /// #     type Edges = osc_bus_controller::testutil::instrument::FakeEdges;
-    /// # }
     /// # struct Sink;
     /// # impl RecordSink for Sink {
     /// #     fn record(&mut self, _: impl FnOnce(&mut [u8]) -> usize) -> bool {
@@ -268,9 +254,35 @@ impl ProtocolServer {
     /// server.on_pipe(0..0, &mut bus, &mut Sink);
     /// ```
     ///
+    /// The instrument requests answer UNSUPPORTED, and INFO does not report
+    /// the INSTRUMENT feature: `on_pipe_instrumented` serves them.
+    ///
     /// [`FrameStore::LEN`]: osc_bus_controller::traits::FrameStore::LEN
     /// [`REQUEST_BUFFER_LEN`]: crate::pipe::REQUEST_BUFFER_LEN
-    pub fn on_pipe<P: ServerProviders>(
+    pub fn on_pipe<P: Providers>(
+        &mut self,
+        bytes: Range<usize>,
+        bus: &mut BusController<P>,
+        sink: &mut impl RecordSink,
+    ) -> usize {
+        self.serve::<P, Plain>(bytes, bus, sink)
+    }
+
+    /// [`on_pipe`](Self::on_pipe) for a port whose engine providers also
+    /// implement [`InstrumentProviders`]: it serves the instrument requests
+    /// (adapter-protocol sec 9) as well, and INFO reports the INSTRUMENT
+    /// feature.
+    #[cfg(feature = "instrument")]
+    pub fn on_pipe_instrumented<P: InstrumentProviders>(
+        &mut self,
+        bytes: Range<usize>,
+        bus: &mut BusController<P>,
+        sink: &mut impl RecordSink,
+    ) -> usize {
+        self.serve::<P, Instrumented>(bytes, bus, sink)
+    }
+
+    fn serve<P: Providers, E: Entry<P>>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
@@ -281,7 +293,7 @@ impl ProtocolServer {
         while at < bytes.end && !self.ended {
             let mut n = 0;
             if !sink.record(|out| {
-                let (taken, record) = self.take(at..bytes.end, bus, out);
+                let (taken, record) = self.take::<P, E>(at..bytes.end, bus, out);
                 n = taken;
                 record
             }) {
@@ -301,11 +313,7 @@ impl ProtocolServer {
 
     /// Drain engine events into records while `sink` has room. Call freely
     /// (idle loop, after ISR wakes, after `on_pipe`).
-    pub fn pump<P: ServerProviders>(
-        &mut self,
-        bus: &mut BusController<P>,
-        sink: &mut impl RecordSink,
-    ) {
+    pub fn pump<P: Providers>(&mut self, bus: &mut BusController<P>, sink: &mut impl RecordSink) {
         let mut idle = false;
         while !idle && sink.record(|out| self.pump_one(bus, out, &mut idle)) {}
     }
@@ -315,7 +323,7 @@ impl ProtocolServer {
     /// builds nothing (adapter-protocol sec 3), and neither does a reply
     /// whose payload the receive ring overran before the copy: the exchange
     /// result counts it in `laps` and not in `frames`.
-    fn pump_one<P: ServerProviders>(
+    fn pump_one<P: Providers>(
         &mut self,
         bus: &mut BusController<P>,
         out: &mut [u8],
@@ -405,13 +413,14 @@ impl ProtocolServer {
     /// Serves the request at the front of `bytes` if it is whole. Returns
     /// the bytes it took, 0 while the request is not whole, and the length
     /// of the record built in `out`, 0 for none.
-    fn take<P: ServerProviders>(
+    fn take<P: Providers, E: Entry<P>>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> (usize, usize) {
         let avail = bytes.len();
+        let features = self.features | E::INSTRUMENT;
         // The request is parsed where it is and named by place: the borrow
         // of the store ends before the bus is used.
         let (kind, seq, len, admitted) = {
@@ -429,16 +438,15 @@ impl ProtocolServer {
                 return (len, self.breach(out));
             }
             let body = bytes.start + HEADER;
-            let admitted =
-                kind::admit(rec.kind, Features(self.features), self.mode).and_then(|k| {
-                    let r = Request::parse(rec.kind, rec.body).map_err(DecodeError::code)?;
-                    let tail = r.tail().map_or(Span { at: body, len: 0 }, |t| Span {
-                        at: body + t.at,
-                        len: t.bytes.len(),
-                    });
-                    let order = engine::to_engine::<P::Deadline>(&r, tail, self.features)?;
-                    Ok((k.class, order))
+            let admitted = kind::admit(rec.kind, Features(features), self.mode).and_then(|k| {
+                let r = Request::parse(rec.kind, rec.body).map_err(DecodeError::code)?;
+                let tail = r.tail().map_or(Span { at: body, len: 0 }, |t| Span {
+                    at: body + t.at,
+                    len: t.bytes.len(),
                 });
+                let order = engine::to_engine::<P::Deadline>(&r, tail, features)?;
+                Ok((k.class, order))
+            });
             (rec.kind, rec.seq, len, admitted)
         };
         let (class, order) = match admitted {
@@ -448,7 +456,7 @@ impl ProtocolServer {
         // With nothing behind the request the CRC goes behind it, so the
         // store needs the room.
         let followed = len < avail || bytes.start + len + 2 > REQUEST_BUFFER_LEN;
-        let record = self.request(kind, seq, class, order, followed, bus, out);
+        let record = self.request::<P, E>(kind, seq, class, order, followed, bus, out);
         (len, record)
     }
 
@@ -462,7 +470,7 @@ impl ProtocolServer {
 
 /// Moves a payload down 2 bytes inside its own request, so the frame's CRC
 /// lands on the request's last two bytes and not on the request behind it.
-fn make_room<P: ServerProviders>(
+fn make_room<P: Providers>(
     req: StagedCommand,
     bus: &mut BusController<P>,
 ) -> Result<StagedCommand, SubmitError> {
@@ -512,7 +520,7 @@ impl ProtocolServer {
     /// more bytes follow the request. Returns the length of the answer
     /// built in `out`, 0 when the answer comes later.
     #[allow(clippy::too_many_arguments)]
-    fn request<P: ServerProviders>(
+    fn request<P: Providers, E: Entry<P>>(
         &mut self,
         kind: u8,
         seq: u16,
@@ -529,7 +537,7 @@ impl ProtocolServer {
             Order::Info => {
                 let ticks_per_ms = P::Deadline::TICKS_PER_US as u64 * 1_000;
                 let mut info = Info::default();
-                info.features = Features(self.features);
+                info.features = Features(self.features | E::INSTRUMENT);
                 info.ticks_per_us = P::Deadline::TICKS_PER_US;
                 info.max_request = MAX_REQUEST as u16;
                 info.max_response = MAX_RESPONSE as u16;
@@ -582,7 +590,7 @@ impl ProtocolServer {
                 }
             }
             Order::Wire(op) => {
-                let record = wire::handle(op, kind, seq, bus, out);
+                let record = E::wire(op, kind, seq, bus, out);
                 if record == 0 {
                     self.active = Some(Active::new(seq, kind, false));
                 }
@@ -593,7 +601,7 @@ impl ProtocolServer {
 
     /// Returns the length of the ERROR built in `out`, 0 when the engine
     /// took the command.
-    fn submit<P: ServerProviders>(
+    fn submit<P: Providers>(
         &mut self,
         seq: u16,
         kind: u8,
@@ -615,6 +623,41 @@ impl ProtocolServer {
     }
 }
 
+/// How an entry point of the server serves the instrument requests.
+trait Entry<P: Providers> {
+    /// `Features::INSTRUMENT` for an entry that serves them, else 0.
+    const INSTRUMENT: u16;
+
+    /// Serves an instrument request; see [`wire::handle`].
+    fn wire(op: wire::Op, kind: u8, seq: u16, bus: &mut BusController<P>, out: &mut [u8]) -> usize;
+}
+
+/// [`ProtocolServer::on_pipe`]: no instrument requests.
+struct Plain;
+
+impl<P: Providers> Entry<P> for Plain {
+    const INSTRUMENT: u16 = 0;
+
+    // Without the INSTRUMENT bit `kind::admit` refuses every instrument kind
+    // before an order is made, so no op reaches here.
+    fn wire(_: wire::Op, kind: u8, seq: u16, _: &mut BusController<P>, out: &mut [u8]) -> usize {
+        error(out, seq, kind, ErrorCode::Unsupported)
+    }
+}
+
+/// [`ProtocolServer::on_pipe_instrumented`].
+#[cfg(feature = "instrument")]
+struct Instrumented;
+
+#[cfg(feature = "instrument")]
+impl<P: InstrumentProviders> Entry<P> for Instrumented {
+    const INSTRUMENT: u16 = Features::INSTRUMENT;
+
+    fn wire(op: wire::Op, kind: u8, seq: u16, bus: &mut BusController<P>, out: &mut [u8]) -> usize {
+        wire::handle(op, kind, seq, bus, out)
+    }
+}
+
 /// Builds an ERROR in `out` and returns its length.
 fn error(out: &mut [u8], seq: u16, kind: u8, code: ErrorCode) -> usize {
     built(response::error(out, seq, kind, code))
@@ -630,12 +673,14 @@ mod tests {
 
     use super::*;
     use crate::testutil::server::Rig;
-    use crate::testutil::server::{BOARD_RAILS, Resp, ping, req, rig, stream_arm};
+    use crate::testutil::server::{BOARD_RAILS, Resp, Sink, on_pipe, ping, req, rig, stream_arm};
     use osc_adapter_protocol::code::Outcome;
     use osc_adapter_protocol::envelope::KIND_NONE;
     use osc_adapter_protocol::kind::*;
     use osc_adapter_protocol::result::{Exchange, RESET_WATCHDOG};
-    use osc_bus_controller::testutil::{FakeDeadline, WireOp, sealed_status};
+    use osc_bus_controller::testutil::{
+        FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire, WireOp, sealed_status,
+    };
     use tinyboot_protocol::crc::{CRC_INIT, crc16};
 
     /// The adapter's chip features as the rig's server holds them.
@@ -693,12 +738,12 @@ mod tests {
             records: Vec::new(),
         };
         r.store.write(0, &packet);
-        let mut taken = r.server.on_pipe(0..packet.len(), &mut r.bus, &mut sink);
+        let mut taken = on_pipe(&mut r.server, 0..packet.len(), &mut r.bus, &mut sink);
         assert!(taken < packet.len(), "the queue fills first");
         while taken < packet.len() {
             // The host reads the queue empty, the packet is offered again.
             sink.free = 4096;
-            taken += r.server.on_pipe(taken..packet.len(), &mut r.bus, &mut sink);
+            taken += on_pipe(&mut r.server, taken..packet.len(), &mut r.bus, &mut sink);
         }
         assert_eq!(
             sink.refused, 0,
@@ -1220,6 +1265,60 @@ mod tests {
             );
         }
         assert!(r.wire.log().is_empty());
+    }
+
+    /// Engine providers with no instrument side, as a port that serves none
+    /// implements them.
+    struct PlainProviders;
+
+    impl osc_bus_controller::traits::Providers for PlainProviders {
+        type Ring = FakeRing;
+        type Deadline = FakeDeadline;
+        type Tx = FakeWire;
+        type Baud = FakeBaud;
+        type Store = FakeStore;
+    }
+
+    /// `on_pipe` serves a port without the instrument providers, in a build
+    /// with or without the `instrument` feature, as the basic profile.
+    #[test]
+    fn the_plain_entry_serves_no_instrument_request() {
+        let (store, ring) = (FakeStore::new(), FakeRing::new());
+        let wire = FakeWire::new(&store, &ring);
+        let mut bus = BusController::<PlainProviders>::new(
+            ring,
+            FakeDeadline::new(),
+            wire,
+            FakeBaud::default(),
+            store.clone(),
+            BaudRate::B1000000,
+        );
+        let mut server = ProtocolServer::new(CHIP, BOARD_RAILS);
+        let mut sink = Sink::default();
+        let mut bytes = req(GET_INFO, 1, &[]);
+        for kind in WIRE_SEND..=ADAPTER_PANIC {
+            bytes.extend(req(kind, 2, &[]));
+        }
+        store.write(0, &bytes);
+        let taken = server.on_pipe(0..bytes.len(), &mut bus, &mut sink);
+        assert_eq!(taken, bytes.len());
+        let got: Vec<Resp> = sink.records.iter().map(|r| Resp::parse(r)).collect();
+        let Resp::Done { result, .. } = &got[0] else {
+            panic!("INFO first: {got:?}");
+        };
+        assert_eq!(
+            Info::parse(result).unwrap().features.0,
+            CHIP,
+            "no INSTRUMENT"
+        );
+        let want: Vec<Resp> = (WIRE_SEND..=ADAPTER_PANIC)
+            .map(|kind| Resp::Error {
+                seq: 2,
+                kind,
+                code: ErrorCode::Unsupported,
+            })
+            .collect();
+        assert_eq!(got[1..], want);
     }
 
     #[cfg(not(feature = "instrument"))]
