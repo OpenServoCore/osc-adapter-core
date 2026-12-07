@@ -18,7 +18,9 @@ use osc_adapter_protocol::response::{self, TbHead};
 use osc_adapter_protocol::result::{BusState, Diag, Info, RailState};
 use osc_adapter_protocol::{DecodeError, EncodeError};
 
-use osc_bus_controller::engine::{BusController, Event, MAX_TB_PAYLOAD, Span, SubmitError};
+use osc_bus_controller::engine::{
+    BusController, Event, MAX_TB_PAYLOAD, Span, StagedCommand, SubmitError,
+};
 use osc_bus_controller::traits::Deadline;
 // With the instrument requests the server needs the engine's instrument
 // providers.
@@ -371,10 +373,9 @@ impl ProtocolServer {
 /// Moves a payload down 2 bytes inside its own request, so the frame's CRC
 /// lands on the request's last two bytes and not on the request behind it.
 fn make_room<P: ServerProviders>(
-    req: osc_bus_controller::engine::Request,
+    req: StagedCommand,
     bus: &mut BusController<P>,
-) -> Result<osc_bus_controller::engine::Request, SubmitError> {
-    use osc_bus_controller::engine::Request;
+) -> Result<StagedCommand, SubmitError> {
     let down = |p: Span, bus: &mut BusController<P>| {
         bus.store(p.at - 2..p.end())?.copy_within(2.., 0);
         Ok(Span {
@@ -383,31 +384,34 @@ fn make_room<P: ServerProviders>(
         })
     };
     Ok(match req {
-        Request::Exchange {
-            id,
-            inst,
-            payload,
-            stream_window_us,
-        } => Request::Exchange {
+        StagedCommand::Exchange { id, inst, payload } => StagedCommand::Exchange {
             id,
             inst,
             payload: down(payload, bus)?,
-            stream_window_us,
         },
-        Request::TbExchange {
+        StagedCommand::ExchangeStream {
+            id,
+            inst,
+            payload,
+            window_us,
+        } => StagedCommand::ExchangeStream {
+            id,
+            inst,
+            payload: down(payload, bus)?,
+            window_us,
+        },
+        StagedCommand::TbExchange {
             cmd,
             addr,
             flags,
             data,
             expect,
-            window_us,
-        } => Request::TbExchange {
+        } => StagedCommand::TbExchange {
             cmd,
             addr,
             flags,
             data: down(data, bus)?,
             expect,
-            window_us,
         },
         other => other,
     })
@@ -502,7 +506,7 @@ impl ProtocolServer {
         &mut self,
         seq: u16,
         kind: u8,
-        req: osc_bus_controller::engine::Request,
+        req: StagedCommand,
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> usize {
@@ -887,14 +891,13 @@ mod tests {
     #[test]
     fn a_span_with_no_room_for_its_frame_answers_too_long() {
         let mut r = rig();
-        let req = osc_bus_controller::engine::Request::Exchange {
+        let req = StagedCommand::Exchange {
             id: Id::new(5),
             inst: Inst::instruction(Opcode::Ping, 0),
             payload: osc_bus_controller::engine::Span {
                 at: REQUEST_BUFFER_LEN - 1,
                 len: 0,
             },
-            stream_window_us: None,
         };
         let mut out = [0; MAX_RESPONSE];
         let n = r.server.submit(7, OSC_EXCHANGE, req, &mut r.bus, &mut out);
@@ -1534,11 +1537,10 @@ mod tests {
     fn a_bus_event_no_request_owns_sends_nothing() {
         let mut r = rig();
         r.bus
-            .submit(osc_bus_controller::engine::Request::Exchange {
+            .submit(StagedCommand::Exchange {
                 id: Id::new(5),
                 inst: Inst::instruction(Opcode::Ping, 0),
                 payload: Span { at: 10, len: 0 },
-                stream_window_us: None,
             })
             .unwrap();
         r.bus.on_tx_complete();
