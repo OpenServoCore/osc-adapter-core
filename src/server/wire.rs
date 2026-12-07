@@ -107,7 +107,9 @@ pub(super) fn handle<P: InstrumentProviders>(
         Err(SubmitError::Busy) => ErrorCode::Busy,
         // Every rate WIRE_BAUD refuses, the floor included, is BAD_RATE.
         Err(SubmitError::Invalid(_)) if kind == kind::WIRE_BAUD => ErrorCode::BadRate,
-        Err(SubmitError::Invalid(InvalidReason::TooLong)) => ErrorCode::TooLong,
+        Err(SubmitError::Invalid(InvalidReason::TooLong | InvalidReason::BadSpan)) => {
+            ErrorCode::TooLong
+        }
         Err(SubmitError::Invalid(InvalidReason::BadRate)) => ErrorCode::BadRate,
         Err(_) => ErrorCode::Malformed,
     };
@@ -133,6 +135,9 @@ mod tests {
     use osc_adapter_protocol::envelope::{HEADER, KIND_NONE, SEQ_NONE};
     use osc_adapter_protocol::kind::*;
 
+    use osc_bus_controller::engine::Span;
+
+    use crate::records::{MAX_RESPONSE, REQUEST_BUFFER_LEN};
     use crate::server::{DRAIN_MAX, WIRE_BURST_STREAM_MAX};
     use crate::testutil::server::{Resp, ping, req, rig};
     use osc_bus_controller::testutil::WireOp;
@@ -426,6 +431,22 @@ mod tests {
             }]
         );
         assert_eq!(r.baud.applied_raw(), vec![0x000F_26AF]);
+    }
+
+    #[test]
+    fn a_wire_span_past_the_store_answers_too_long() {
+        let mut r = rig();
+        let past = Span {
+            at: REQUEST_BUFFER_LEN - 1,
+            len: 4,
+        };
+        let mut out = [0; MAX_RESPONSE];
+        let n = super::handle(super::Op::Send(past), WIRE_SEND, 7, &mut r.bus, &mut out);
+        assert_eq!(
+            Resp::parse(&out[..n]),
+            error(7, WIRE_SEND, ErrorCode::TooLong)
+        );
+        assert!(r.wire.log().is_empty(), "nothing reached the wire");
     }
 
     #[test]
