@@ -21,7 +21,7 @@ use osc_adapter_protocol::{DecodeError, EncodeError};
 use osc_bus_controller::engine::{
     BusController, Event, MAX_TB_PAYLOAD, Span, StagedCommand, SubmitError,
 };
-use osc_bus_controller::traits::Deadline;
+use osc_bus_controller::traits::{Deadline, FrameStore};
 // With the instrument requests the server needs the engine's instrument
 // providers.
 #[cfg(feature = "instrument")]
@@ -197,12 +197,65 @@ impl ProtocolServer {
     /// A bus request's frame is sent from the request's own bytes, with its
     /// CRC in the two bytes behind the request when nothing follows it in
     /// `bytes`. [`BusController::held`] names the bytes the bus still sends from.
+    ///
+    /// The bus's frame store is the pipe's request buffer, so a port whose
+    /// [`FrameStore::LEN`] is not [`REQUEST_BUFFER_LEN`] does not build:
+    ///
+    /// ```compile_fail
+    /// # use core::ops::Range;
+    /// # use osc_adapter_core::server::{ProtocolServer, Rails, RecordSink};
+    /// # use osc_bus_controller::engine::BusController;
+    /// # use osc_bus_controller::testutil::{FakeBaud, FakeDeadline, FakeRing, FakeStore, FakeWire};
+    /// # use osc_bus_controller::traits::{FrameStore, Providers};
+    /// # use osc_servo_abi::baud::BaudRate;
+    /// struct HalfStore(FakeStore);
+    /// impl FrameStore for HalfStore {
+    ///     const LEN: usize = 1024;
+    ///     fn bytes(&mut self, range: Range<usize>) -> &mut [u8] {
+    ///         self.0.bytes(range)
+    ///     }
+    /// }
+    /// # struct Port;
+    /// # impl Providers for Port {
+    /// #     type Ring = FakeRing;
+    /// #     type Deadline = FakeDeadline;
+    /// #     type Tx = FakeWire;
+    /// #     type Baud = FakeBaud;
+    /// #     type Store = HalfStore;
+    /// # }
+    /// # #[cfg(feature = "instrument")]
+    /// # impl osc_bus_controller::traits::InstrumentProviders for Port {
+    /// #     type Edges = osc_bus_controller::testutil::instrument::FakeEdges;
+    /// # }
+    /// # struct Sink;
+    /// # impl RecordSink for Sink {
+    /// #     fn record(&mut self, _: impl FnOnce(&mut [u8]) -> usize) -> bool {
+    /// #         false
+    /// #     }
+    /// # }
+    /// # let (store, ring) = (FakeStore::new(), FakeRing::new());
+    /// # let wire = FakeWire::new(&store, &ring);
+    /// # let mut bus = BusController::<Port>::new(
+    /// #     ring,
+    /// #     FakeDeadline::new(),
+    /// #     wire,
+    /// #     FakeBaud::default(),
+    /// #     HalfStore(store),
+    /// #     BaudRate::B1000000,
+    /// # );
+    /// let mut server = ProtocolServer::new(0, Rails { present: 0, boot: 0 });
+    /// server.on_pipe(0..0, &mut bus, &mut Sink);
+    /// ```
+    ///
+    /// [`FrameStore::LEN`]: osc_bus_controller::traits::FrameStore::LEN
+    /// [`REQUEST_BUFFER_LEN`]: crate::pipe::REQUEST_BUFFER_LEN
     pub fn on_pipe<P: ServerProviders>(
         &mut self,
         bytes: Range<usize>,
         bus: &mut BusController<P>,
         sink: &mut impl RecordSink,
     ) -> usize {
+        const { assert!(<P::Store as FrameStore>::LEN == REQUEST_BUFFER_LEN) }
         let mut at = bytes.start;
         while at < bytes.end && !self.ended {
             let mut n = 0;
