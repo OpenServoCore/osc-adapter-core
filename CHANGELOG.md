@@ -14,7 +14,7 @@ The first release.
 - The board supplies its USB power draw (`Identity::max_power_ma`, bMaxPower), its serial number as bytes (`Identity::serial`) and its target rails with their state at boot (`Rails`, passed to `ProtocolServer::new`). A rail the board lacks reads 0 in a RAILS result and is never turned on.
 - `Endpoints::HIGH_SPEED_CAPABLE`, `Endpoints::PACKET_ALIGN` and `Endpoints::set_address` describe the controller, and the `Endpoints` docs list what a port's USB controller has to provide.
 - A refused SET_BUS or WIRE_BAUD rate is answered with `BAD_RATE`, and the rate in force stays.
-- The protocol server copies each reply payload from the receive ring straight into its FRAME record. A payload that the ring overran before the copy sends no FRAME, and the exchange result counts it in `laps`.
+- The protocol server copies each reply payload from the receive ring straight into its FRAME record. A payload that the ring overran before the copy sends no FRAME, and the exchange result counts it in `laps` and not in `frames`. The FRAMEs of a stream or a collect are numbered as they are sent, so a lost one leaves no gap in `slot`.
 - `records::REQUEST_BUFFER_LEN` is the length of the request buffer, which the port's frame store gives as `FrameStore::LEN`.
 - The IN queue is a `dma_buffers::queue::Queue`. `RecordSink::record` takes a closure that builds one record in the room the queue reserves.
 - The `instrument` feature, with the instrument requests (raw wire operations, edge capture and ADAPTER_PANIC). With it, the protocol server takes an engine whose providers implement `osc_bus_controller::traits::InstrumentProviders`. `server::DRAIN_MAX` caps the entries of one edge drain.
