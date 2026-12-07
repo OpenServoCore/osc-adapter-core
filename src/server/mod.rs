@@ -1167,6 +1167,11 @@ mod tests {
             }]
         );
         assert_eq!(r.bus.response_deadline_us(), 200);
+        assert_eq!(
+            r.bus.flash_stall_us(),
+            osc_bus_controller::engine::DEFAULT_FLASH_STALL_US,
+            "the protocol states no stall: the OSC servo's"
+        );
 
         r.send(&req(OSC_RESCUE, 0x0B, &[]));
         assert_eq!(r.wire.log()[..2], [WireOp::Claim, WireOp::HoldLow]);
