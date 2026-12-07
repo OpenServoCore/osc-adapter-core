@@ -18,7 +18,7 @@ use osc_protocol::wire::{Id, Inst, Opcode};
 
 use super::*;
 use crate::server::{AdapterRequest, MAX_REQUEST, MAX_RESPONSE, RecordSink};
-use crate::testutil::server::{Resp, Rig, req, rig_on};
+use crate::testutil::server::{Resp, Rig, on_pipe, req, rig_on};
 use crate::testutil::{EpOp, FakeEndpoints};
 use crate::traits::UsbEvent;
 use osc_bus_controller::testutil::WireOp;
@@ -205,7 +205,7 @@ fn take_out(p: &mut Pipe<FakeEndpoints>, ep: &FakeEndpoints) -> Option<Vec<u8>> 
 /// Offers the requests waiting to the server, as the main loop does.
 fn serve(p: &mut Pipe<FakeEndpoints>, r: &mut Rig) -> bool {
     p.receive(|bytes, sink| {
-        let n = r.server.on_pipe(bytes, &mut r.bus, sink);
+        let n = on_pipe(&mut r.server, bytes, &mut r.bus, sink);
         let held = r.bus.held().map(|h| h.at..h.end());
         r.store.report_held(held.clone());
         (n, held)

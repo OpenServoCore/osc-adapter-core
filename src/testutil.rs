@@ -726,9 +726,7 @@ pub mod server {
             }
             self.store.write(end, bytes);
             end += bytes.len();
-            let taken = self
-                .server
-                .on_pipe(start..end, &mut self.bus, &mut self.sink);
+            let taken = on_pipe(&mut self.server, start..end, &mut self.bus, &mut self.sink);
             self.pending = start + taken..end;
         }
 
@@ -750,6 +748,21 @@ pub mod server {
                 .map(|r| Resp::parse(&r))
                 .collect()
         }
+    }
+
+    /// Offers `bytes` to `server` through the entry that serves the
+    /// instrument requests when the feature is on.
+    pub fn on_pipe(
+        server: &mut ProtocolServer,
+        bytes: Range<usize>,
+        bus: &mut BusController<TestProviders>,
+        sink: &mut impl RecordSink,
+    ) -> usize {
+        #[cfg(feature = "instrument")]
+        let taken = server.on_pipe_instrumented(bytes, bus, sink);
+        #[cfg(not(feature = "instrument"))]
+        let taken = server.on_pipe(bytes, bus, sink);
+        taken
     }
 
     /// A server with the chip adapter's features (rails, adapter IAP).

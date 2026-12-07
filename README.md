@@ -72,7 +72,7 @@ The main loop of [osc-adapter-ch32](https://github.com/OpenServoCore/osc-adapter
 
 | Feature | Default | What it adds |
 |---|---|---|
-| `instrument` | off | The instrument requests of the protocol: raw wire operations, wire-edge capture and a request that makes the adapter panic. Turns on `instrument` in osc-adapter-protocol and in osc-bus-controller. |
+| `instrument` | off | The instrument requests of the protocol: raw wire operations, wire-edge capture and a request that makes the adapter panic. `ProtocolServer::on_pipe_instrumented` serves them, for an engine whose providers also implement `InstrumentProviders` of osc-bus-controller, which adds the edge capture. The feature only adds items: `on_pipe` and the rest of the API stay as they are, so a port written without it also builds with it. Turns on `instrument` in osc-adapter-protocol and in osc-bus-controller. |
 
 ## Concepts
 
