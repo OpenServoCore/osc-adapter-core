@@ -442,6 +442,44 @@ fn a_full_speed_only_controller_stalls_the_qualifier() {
 }
 
 #[test]
+fn the_other_speed_configuration_is_the_configuration_at_the_other_speed() {
+    for (hs, mps) in SPEEDS {
+        let other = if mps == 512 { 64 } else { 512 };
+        let (mut p, ep) = pipe(hs);
+        step(&mut p, &ep, UsbEvent::BusReset);
+        let mut config = control_read(&mut p, &ep, get_descriptor(2, 0, 255));
+        let other_speed = control_read(&mut p, &ep, get_descriptor(7, 0, 255));
+        assert_eq!(other_speed.len(), 32);
+        assert_eq!(other_speed[1], 7, "bDescriptorType");
+        for ep_desc in [&other_speed[18..25], &other_speed[25..32]] {
+            assert_eq!(u16::from_le_bytes([ep_desc[4], ep_desc[5]]) as usize, other);
+        }
+        config[1] = 7;
+        for at in [22, 29] {
+            config[at..at + 2].copy_from_slice(&(other as u16).to_le_bytes());
+        }
+        assert_eq!(other_speed, config);
+    }
+}
+
+#[test]
+fn a_full_speed_only_controller_stalls_the_other_speed_configuration() {
+    let ep = FakeEndpoints::<false>::new(false);
+    let identity = Identity {
+        product: "osc-test",
+        serial: &UID,
+        max_power_ma: 500,
+    };
+    let mut p = Pipe::new(ep.clone(), &identity);
+    for event in [UsbEvent::BusReset, get_descriptor(7, 0, 255)] {
+        ep.clear();
+        ep.event(event);
+        p.poll();
+    }
+    assert!(ep.log().contains(&EpOp::Ep0Stall));
+}
+
+#[test]
 fn set_address_takes_effect_after_the_status_stage() {
     let (mut p, ep) = pipe(true);
     step(&mut p, &ep, UsbEvent::BusReset);
@@ -511,7 +549,7 @@ fn an_unknown_request_stalls_endpoint_0() {
         ]
     );
     for unknown in [
-        get_descriptor(7, 0, 64),
+        get_descriptor(8, 0, 64),
         get_descriptor(3, 5, 64),
         setup(0x00, 9, 2, 0, 0),
     ] {
@@ -2340,6 +2378,7 @@ fn the_descriptors_keep_their_bytes() {
             reads.push((name, get_descriptor(3, i, 0xFFFF)));
         }
         reads.push(("qualifier", get_descriptor(6, 0, 0xFFFF)));
+        reads.push(("other-speed", get_descriptor(7, 0, 0xFFFF)));
         reads.push(("bos", get_descriptor(15, 0, 0xFFFF)));
         reads.push(("ms-os-2.0", setup(0xC0, 0x20, 0, 7, 0xFFFF)));
         for (name, read) in reads {
