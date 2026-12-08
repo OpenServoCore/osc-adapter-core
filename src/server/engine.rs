@@ -1,6 +1,7 @@
 //! The conversions between the protocol's types and the bus engine's: a
 //! parsed request to the order the server acts on, a terminal to the
-//! exchange result, an engine refusal to an ERROR code.
+//! exchange result, an engine refusal to an ERROR code; and the move of a
+//! payload that makes room for its frame's CRC.
 
 use osc_adapter_protocol::bus::{OSC_RATES, TB_RATES};
 use osc_adapter_protocol::code::{BusMode, ErrorCode, Expect, Features, Outcome};
@@ -9,9 +10,10 @@ use osc_adapter_protocol::result::Exchange;
 
 use osc_bus_controller::command::{Outcome as EngineOutcome, TbExpect};
 use osc_bus_controller::engine::{
-    DEFAULT_FLASH_STALL_US, InvalidReason, Span, StagedCommand, Terminal, window_fits,
+    BusController, DEFAULT_FLASH_STALL_US, InvalidReason, Span, StagedCommand, SubmitError,
+    Terminal, window_fits,
 };
-use osc_bus_controller::traits::Deadline;
+use osc_bus_controller::traits::{Deadline, Providers};
 use osc_protocol::wire::{Id, Inst};
 
 use super::{Active, wire};
@@ -95,6 +97,53 @@ pub(super) fn to_engine<D: Deadline>(
             })
         }
         ref other => Order::Wire(wire::op(other, tail)?),
+    })
+}
+
+/// Moves a payload down 2 bytes inside its own request, so the frame's CRC
+/// lands on the request's last two bytes and not on the request behind it.
+pub(super) fn make_room<P: Providers>(
+    req: StagedCommand,
+    bus: &mut BusController<P>,
+) -> Result<StagedCommand, SubmitError> {
+    let down = |p: Span, bus: &mut BusController<P>| {
+        bus.store(p.at - 2..p.end())?.copy_within(2.., 0);
+        Ok(Span {
+            at: p.at - 2,
+            len: p.len,
+        })
+    };
+    Ok(match req {
+        StagedCommand::Exchange { id, inst, payload } => StagedCommand::Exchange {
+            id,
+            inst,
+            payload: down(payload, bus)?,
+        },
+        StagedCommand::ExchangeStream {
+            id,
+            inst,
+            payload,
+            window_us,
+        } => StagedCommand::ExchangeStream {
+            id,
+            inst,
+            payload: down(payload, bus)?,
+            window_us,
+        },
+        StagedCommand::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data,
+            expect,
+        } => StagedCommand::TbExchange {
+            cmd,
+            addr,
+            flags,
+            data: down(data, bus)?,
+            expect,
+        },
+        other => other,
     })
 }
 

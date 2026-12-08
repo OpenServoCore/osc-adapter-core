@@ -483,56 +483,7 @@ impl ProtocolServer {
         self.ended = true;
         built(response::framing(out))
     }
-}
 
-/// Moves a payload down 2 bytes inside its own request, so the frame's CRC
-/// lands on the request's last two bytes and not on the request behind it.
-fn make_room<P: Providers>(
-    req: StagedCommand,
-    bus: &mut BusController<P>,
-) -> Result<StagedCommand, SubmitError> {
-    let down = |p: Span, bus: &mut BusController<P>| {
-        bus.store(p.at - 2..p.end())?.copy_within(2.., 0);
-        Ok(Span {
-            at: p.at - 2,
-            len: p.len,
-        })
-    };
-    Ok(match req {
-        StagedCommand::Exchange { id, inst, payload } => StagedCommand::Exchange {
-            id,
-            inst,
-            payload: down(payload, bus)?,
-        },
-        StagedCommand::ExchangeStream {
-            id,
-            inst,
-            payload,
-            window_us,
-        } => StagedCommand::ExchangeStream {
-            id,
-            inst,
-            payload: down(payload, bus)?,
-            window_us,
-        },
-        StagedCommand::TbExchange {
-            cmd,
-            addr,
-            flags,
-            data,
-            expect,
-        } => StagedCommand::TbExchange {
-            cmd,
-            addr,
-            flags,
-            data: down(data, bus)?,
-            expect,
-        },
-        other => other,
-    })
-}
-
-impl ProtocolServer {
     /// One admitted request whose body parsed: `followed` tells whether
     /// more bytes follow the request. Returns the length of the answer
     /// built in `out`, 0 when the answer comes later.
@@ -597,7 +548,7 @@ impl ProtocolServer {
             }
             Order::Engine(req) => {
                 let req = if followed {
-                    make_room(req, bus)
+                    engine::make_room(req, bus)
                 } else {
                     Ok(req)
                 };
