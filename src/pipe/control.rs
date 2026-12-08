@@ -56,11 +56,12 @@ const QUALIFIER_DESC: [u8; 10] = [
 ];
 
 /// Config + interface + two bulk endpoints; `mps` is speed-dependent,
-/// `max_power` in units of 2 mA.
-fn config_desc(dst: &mut [u8], mps: usize, max_power: u8) -> usize {
+/// `max_power` in units of 2 mA. `kind` is `DESC_CONFIG`, or
+/// `DESC_OTHER_SPEED` for the same configuration at the other speed.
+fn config_desc(dst: &mut [u8], kind: u8, mps: usize, max_power: u8) -> usize {
     #[rustfmt::skip]
     let desc: [u8; 32] = [
-        9, DESC_CONFIG, 32, 0,
+        9, kind, 32, 0,
         1,                  // one interface
         1,                  // bConfigurationValue
         0,
@@ -222,14 +223,31 @@ impl Control {
                 }
                 Some(18)
             }
-            DESC_CONFIG => Some(config_desc(&mut self.stage, mps, self.max_power)),
+            DESC_CONFIG => Some(config_desc(
+                &mut self.stage,
+                DESC_CONFIG,
+                mps,
+                self.max_power,
+            )),
             DESC_QUALIFIER if high_speed_capable => {
                 self.stage[..10].copy_from_slice(&QUALIFIER_DESC);
                 Some(10)
             }
-            // Other-speed operation is real but unadvertised; stalling the
-            // descriptor is spec-legal and hosts fall back cleanly.
-            DESC_OTHER_SPEED => None,
+            // The qualifier announces one configuration at the other speed
+            // (USB 2.0 sec 9.6.4).
+            DESC_OTHER_SPEED if high_speed_capable => {
+                let other = if mps == BULK_MPS_HS {
+                    BULK_MPS_FS
+                } else {
+                    BULK_MPS_HS
+                };
+                Some(config_desc(
+                    &mut self.stage,
+                    DESC_OTHER_SPEED,
+                    other,
+                    self.max_power,
+                ))
+            }
             DESC_BOS => {
                 self.stage[..33].copy_from_slice(&BOS_DESC);
                 Some(33)
