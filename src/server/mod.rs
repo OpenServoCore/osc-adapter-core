@@ -108,6 +108,16 @@ impl Active {
     }
 }
 
+/// The header fields of the request being served, and `followed`: whether
+/// more bytes follow the request.
+#[derive(Debug, Clone, Copy)]
+struct RequestHead {
+    kind: u8,
+    seq: u16,
+    class: Class,
+    followed: bool,
+}
+
 /// Adapter-level state the server owns: the chip requests not yet taken
 /// plus the rails mirror (the server is the rails' only writer after boot,
 /// so masked sets compose against it). Each request is a flag of its own,
@@ -473,7 +483,13 @@ impl ProtocolServer {
         // With nothing behind the request the CRC goes behind it, so the
         // store needs the room.
         let followed = len < avail || bytes.start + len + 2 > REQUEST_BUFFER_LEN;
-        let record = self.request::<P, E>(kind, seq, class, order, followed, bus, out);
+        let head = RequestHead {
+            kind,
+            seq,
+            class,
+            followed,
+        };
+        let record = self.request::<P, E>(head, order, bus, out);
         (len, record)
     }
 
@@ -484,20 +500,21 @@ impl ProtocolServer {
         built(response::framing(out))
     }
 
-    /// One admitted request whose body parsed: `followed` tells whether
-    /// more bytes follow the request. Returns the length of the answer
-    /// built in `out`, 0 when the answer comes later.
-    #[allow(clippy::too_many_arguments)]
+    /// One admitted request whose body parsed. Returns the length of the
+    /// answer built in `out`, 0 when the answer comes later.
     fn request<P: Providers, E: Entry<P>>(
         &mut self,
-        kind: u8,
-        seq: u16,
-        class: Class,
+        head: RequestHead,
         order: Order,
-        followed: bool,
         bus: &mut BusController<P>,
         out: &mut [u8],
     ) -> usize {
+        let RequestHead {
+            kind,
+            seq,
+            class,
+            followed,
+        } = head;
         if class == Class::Bus && bus.busy() {
             return error(out, seq, kind, ErrorCode::Busy);
         }
