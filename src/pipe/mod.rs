@@ -1,17 +1,18 @@
-//! The USB pipe: a vendor-class device with endpoint 0 for control
-//! transfers and one bulk pair (EP1 OUT carries requests in, EP1 IN carries
-//! records out), adapter-protocol sec 11. It answers enumeration and the vendor
-//! OPEN_SESSION request, keeps the data toggles and the sessions, receives
-//! the requests in place in its request buffer, and stages the outbound
-//! records in its IN queue, whose storage the controller sends from. The
-//! protocol server owns the framing of the bytes it carries, and the bus sends
-//! each frame from the request buffer, so the pipe writes no packet over a
-//! frame the bus still sends from.
+//! The USB pipe. It is a vendor-class device with endpoint 0 for control
+//! transfers and one bulk pair (adapter-protocol sec 11). EP1 OUT carries
+//! requests in, and EP1 IN carries records out. The pipe answers enumeration
+//! and the vendor OPEN_SESSION request and keeps the data toggles and the
+//! sessions. It receives the requests in place in its request buffer. It
+//! stages the outbound records in its IN queue, and the controller sends
+//! from the queue's storage. The protocol server owns the framing of the
+//! bytes the pipe carries. The bus sends each frame from the request buffer,
+//! so the pipe writes no packet over a frame the bus still sends from.
 //!
-//! The pipe is polled. [`Pipe::poll`] takes one controller event from the
-//! [`Endpoints`] provider and routes it to the matching `on_*` handler. The
-//! controller answers NAK until the provider finishes a transfer event, so
-//! a handler's answer is armed before the host sees the endpoint again.
+//! The main loop polls the pipe. [`Pipe::poll`] takes one controller event
+//! from the [`Endpoints`] provider and routes it to the matching `on_*`
+//! handler. The controller answers NAK until the provider finishes a
+//! transfer event, so a handler's answer is armed before the host sees the
+//! endpoint again.
 
 mod control;
 mod in_queue;
@@ -34,14 +35,14 @@ use control::{BULK_MPS_FS, BULK_MPS_HS, Control, Ep0, MS_VENDOR_CODE};
 use in_queue::{InQueue, owes_zlp};
 use out_buffer::OutBuffer;
 
-/// Bound of the flush ahead of the loader reset (`Pipe::flush`). A host
-/// that stops reading after it asked for the loader forfeits its DONE.
-/// It is the longest bounded stall of the main loop, and the watchdog period
-/// derives from it.
+/// The time limit of the flush before the loader reset ([`Pipe::flush`]). A
+/// host that stops reading after it asked for the loader loses its DONE. It
+/// is the longest time the crate stalls the main loop, so a port's watchdog
+/// must outlast it.
 pub const FLUSH_BOUND_US: u32 = 100_000;
 
-// The `(bmRequestType, bRequest)` pairs the pipe answers: USB 2.0 sec 9.4,
-// and adapter-protocol sec 11 for OPEN_SESSION.
+// The `(bmRequestType, bRequest)` pairs the pipe answers. They come from USB
+// 2.0 sec 9.4, and from adapter-protocol sec 11 for OPEN_SESSION.
 const GET_STATUS_DEVICE: (u8, u8) = (0x80, 0);
 const GET_STATUS_INTERFACE: (u8, u8) = (0x81, 0);
 const GET_STATUS_ENDPOINT: (u8, u8) = (0x82, 0);
@@ -120,8 +121,8 @@ impl<E: Endpoints> Pipe<E> {
         }
     }
 
-    /// Services one pending controller event, if any. Called freely from the
-    /// main loop.
+    /// Services one pending controller event, if any. The main loop can call
+    /// it at any time.
     pub fn poll(&mut self) {
         let Some(event) = self.ep.next_event() else {
             return;
@@ -141,20 +142,22 @@ impl<E: Endpoints> Pipe<E> {
         core::mem::take(&mut self.new_session)
     }
 
-    /// Hands where the requests received and not yet taken are in the
-    /// request buffer, and the IN queue, to `f`. `f` returns how many of the
-    /// bytes it took, at most all of them, and the bytes of the request
-    /// buffer the bus still sends from, as
+    /// Gives `f` the position in the request buffer of the requests received
+    /// and not yet taken, and the IN queue. `f` returns how many of the bytes
+    /// it took, at most all of them, and the bytes of the request buffer that
+    /// the bus still sends from.
     /// [`ProtocolServer::on_pipe`](crate::server::ProtocolServer::on_pipe)
-    /// returns both. The pipe keeps its packets clear of those bytes, and of
+    /// returns both. The pipe keeps its packets clear of those bytes and of
     /// no others, so `f` passes them on as the server reports them.
     ///
-    /// `f` takes whole requests while the sink has a slot, so bytes it
-    /// leaves with a slot free are the start of a request, and the endpoint
-    /// accepts the next packet right behind them. Bytes it leaves with the
-    /// sink full keep the endpoint parked, and they are offered again, as
-    /// they are while no room clear of the bus's frame takes a packet.
-    /// Returns true when `f` took bytes or the endpoint accepts again.
+    /// `f` takes whole requests while the sink has room. Thus, when `f`
+    /// leaves bytes while the sink has room, those bytes are the start of a
+    /// request. The endpoint then accepts the next packet directly behind
+    /// them. When `f` leaves bytes while the sink is full, the endpoint stays
+    /// parked and the pipe offers those bytes again. The pipe also offers
+    /// bytes again while there is no room for a packet clear of the bus's
+    /// frame. Returns true when `f` took bytes or when the endpoint accepts
+    /// again.
     pub fn receive(
         &mut self,
         f: impl FnOnce(Range<usize>, &mut InSink<'_>) -> (usize, Option<Range<usize>>),
@@ -195,14 +198,15 @@ impl<E: Endpoints> Pipe<E> {
         }
     }
 
-    /// Returns true when the IN endpoint is free and a packet is due:
-    /// queued bytes, or the zero-length packet that closes a burst.
+    /// Returns true when the IN endpoint is free and a packet is due. A
+    /// packet is due when the queue holds bytes, or when a burst still needs
+    /// the zero-length packet that closes it.
     pub fn can_send(&self) -> bool {
         self.tx_ready() && (!self.queue.is_empty() || self.zlp_owed)
     }
 
-    /// Arms one IN packet off the queue when [`can_send`](Self::can_send)
-    /// holds, and returns whether it did.
+    /// Arms one IN packet from the queue when [`can_send`](Self::can_send)
+    /// is true. Returns true when it armed one.
     pub fn send_packet(&mut self) -> bool {
         if !self.can_send() {
             return false;
@@ -215,9 +219,12 @@ impl<E: Endpoints> Pipe<E> {
         true
     }
 
-    /// Sends what the queue holds (the DONE of the loader request among it)
-    /// and returns once it is out or once [`FLUSH_BOUND_US`] has passed on
-    /// the clock `now` reads.
+    /// Sends what the queue holds, which includes the DONE of the loader
+    /// request. Returns once all of it is out or once [`FLUSH_BOUND_US`] has
+    /// passed on the clock that `now` reads. `now` reads a free-running `u32`
+    /// tick count at `ticks_per_us` ticks per microsecond. The port calls it
+    /// before it enters its loader for
+    /// [`AdapterRequest::EnterLoader`](crate::server::AdapterRequest::EnterLoader).
     pub fn flush(&mut self, mut now: impl FnMut() -> u32, ticks_per_us: u32) {
         let start = now();
         let bound = FLUSH_BOUND_US.saturating_mul(ticks_per_us);
@@ -229,7 +236,7 @@ impl<E: Endpoints> Pipe<E> {
         }
     }
 
-    /// Current bulk packet ceiling (per negotiated speed).
+    /// The bulk packet size at the negotiated speed.
     fn mps(&self) -> usize {
         if self.ep.high_speed() {
             BULK_MPS_HS
@@ -242,11 +249,11 @@ impl<E: Endpoints> Pipe<E> {
         self.configured && !self.tx_busy
     }
 
-    /// Opens a session with the bulk IN endpoint already parked on NAK: the
-    /// old session's records go, so no byte of them reaches the new one,
-    /// not even inside the loader flush. The old requests go with them,
-    /// and the OUT endpoint accepts again once the bus lets go of the old
-    /// session's frame.
+    /// Opens a session with the bulk IN endpoint already parked on NAK. The
+    /// pipe drops the old session's records, so no byte of them reaches the
+    /// new session, not even inside the loader flush. The pipe also drops
+    /// the old requests, and the OUT endpoint accepts again once the bus
+    /// releases the old session's frame.
     fn start_session(&mut self) {
         self.tx_busy = false;
         self.queue.clear();
@@ -261,10 +268,9 @@ impl<E: Endpoints> Pipe<E> {
         self.close_bulk_pair();
     }
 
-    /// Parks EP1 until SET_CONFIGURATION re-enables it, and ends the
-    /// session that rode it. An unconfigured device has no bulk pair (USB
-    /// 2.0 sec 9.1.1.5), and the outstanding bus request goes with the
-    /// session.
+    /// Parks EP1 until SET_CONFIGURATION enables it again, and ends the
+    /// session on it. An unconfigured device has no bulk pair (USB 2.0 sec
+    /// 9.1.1.5), and the outstanding bus request ends with the session.
     fn close_bulk_pair(&mut self) {
         self.ep.close_bulk();
         self.configured = false;
@@ -283,12 +289,12 @@ impl<E: Endpoints> Pipe<E> {
         let index = u16::from_le_bytes([setup[4], setup[5]]);
         let length = u16::from_le_bytes([setup[6], setup[7]]) as usize;
 
-        // A SETUP mid-transfer aborts the old one (control-pipe law).
+        // A SETUP mid-transfer aborts the old transfer (control-pipe rule).
         self.ctl.state = Ep0::Idle;
 
-        // No request of this device has an OUT data stage. A host to device
-        // request that announces one is stalled as a request error (USB 2.0
-        // sec 9.2.7) before its action runs.
+        // No request of this device has an OUT data stage. The pipe stalls a
+        // host-to-device request that announces one as a request error (USB
+        // 2.0 sec 9.2.7) before its action runs.
         if req_type & DEVICE_TO_HOST == 0 && length != 0 {
             self.ep0_stall();
             return;
@@ -334,10 +340,11 @@ impl<E: Endpoints> Pipe<E> {
                 Some(1)
             }
             SET_INTERFACE if value == 0 => Some(0),
-            // CLEAR_FEATURE(ENDPOINT_HALT): the named EP1 toggle goes back
-            // to DATA0 in the pipe and in the endpoint's register both. The
-            // register is not rewritten until the next packet otherwise,
-            // and the packets in between are taken for duplicates.
+            // CLEAR_FEATURE(ENDPOINT_HALT) puts the toggle of the named EP1
+            // endpoint back to DATA0, in the pipe and in the endpoint's
+            // register. Otherwise nothing rewrites the register until the
+            // next packet, and the packets in between are taken for
+            // duplicates.
             CLEAR_FEATURE_ENDPOINT if value == 0 => {
                 match index as u8 {
                     0x01 => {
@@ -364,7 +371,7 @@ impl<E: Endpoints> Pipe<E> {
         match reply {
             None => self.ep0_stall(),
             Some(0) if length == 0 => {
-                // No-data request: zero-length status IN, DATA1.
+                // A no-data request gets a zero-length status IN on DATA1.
                 self.ep.ep0_send(&[], true);
                 self.ctl.state = Ep0::StatusIn;
             }
@@ -407,7 +414,7 @@ impl<E: Endpoints> Pipe<E> {
             0 => match self.ctl.state {
                 Ep0::DataIn { pos, len, zlp } if pos < len || zlp => self.ep0_send_chunk(),
                 Ep0::DataIn { .. } => {
-                    // Data phase done: arm the zero-length status OUT.
+                    // The data phase is done. Arm the zero-length status OUT.
                     self.ep.ep0_expect_status();
                     self.ctl.state = Ep0::StatusOut;
                 }
@@ -435,8 +442,9 @@ impl<E: Endpoints> Pipe<E> {
             }
             1 => {
                 if !toggle_ok {
-                    // Duplicate packet (lost ACK): keep our toggle, stay
-                    // ACK-armed; the host's retry lands with the right one.
+                    // A duplicate packet after a lost ACK. The pipe keeps its
+                    // toggle and the endpoint stays armed with ACK. The
+                    // host's retry arrives with the right toggle.
                     return;
                 }
                 self.rx_tog = !self.rx_tog;
@@ -460,26 +468,26 @@ impl<E: Endpoints> Pipe<E> {
         self.accept_or_park();
     }
 
-    /// Drop the bulk pair's in-flight packets. Both toggles stay: the host
-    /// keeps its own across a reopen, and an IN packet never ACKed never
-    /// advanced ours.
+    /// Drops the bulk pair's in-flight packets. Both toggles stay as they
+    /// are. The host keeps its own toggles across a reopen, and an IN packet
+    /// that was never ACKed never advanced the pipe's toggle.
     fn open_session(&mut self) {
         self.ep.in_nak();
         self.start_session();
-        // The OUT endpoint may be accepting: it parks before its address
+        // The OUT endpoint may be accepting, so it parks before its address
         // moves.
         let at = self.out.park_room(self.mps(), E::PACKET_ALIGN);
         self.ep.out_park(at, self.rx_tog);
         self.try_accept();
     }
 
-    /// Accepts at once if room clear of the frame last reported is there,
-    /// else parks where a refused packet hits no byte in use. The event in
-    /// hand is a SETUP. The manual does not say whether the controller
-    /// answers NAK on endpoint 1 until it is finished, so that the OUT
-    /// endpoint moves with no packet on its way. On a CH32V305, 200 new
-    /// sessions opened into a running stream each answered their first
-    /// request.
+    /// Accepts at once if there is room clear of the frame last reported.
+    /// Otherwise it parks where a refused packet hits no byte in use. The
+    /// event being handled is a SETUP. The manual does not say whether the
+    /// controller answers NAK on endpoint 1 until that event is finished, so
+    /// that the OUT endpoint moves with no packet on its way. A CH32V305 was seen to
+    /// answer the first request of every new session opened into a running
+    /// stream.
     fn accept_or_park(&mut self) {
         if !self.try_accept() {
             let at = self.out.park_room(self.mps(), E::PACKET_ALIGN);

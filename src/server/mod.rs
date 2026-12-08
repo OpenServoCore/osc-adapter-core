@@ -1,12 +1,13 @@
-//! The protocol server: the chip-agnostic server that bridges pipe records
-//! to the engine, and the adapter's own size limits, which INFO reports
-//! (adapter-protocol sec 5). Pipe bytes in, engine commands down, engine
-//! events up, records out. Sans-io: the chip (or a test) offers `on_pipe`
-//! where the bytes the carrier received and not yet taken are in the
-//! engine's frame store, and the server builds records in the slots of a
-//! [`RecordSink`]; nothing here knows about USB. A bus request's frame is
-//! sent from the bytes of the request itself.
-//! Depends on the bus engine; the engine never depends on this.
+//! The protocol server and the adapter's own size limits. INFO reports the
+//! limits (adapter-protocol sec 5). The protocol server is chip-agnostic. It
+//! connects the pipe's records to the engine.
+//!
+//! The server is sans-io. The chip (or a test) gives `on_pipe` the position
+//! of the bytes that the pipe received and that the server has not taken
+//! yet. The position is in the engine's frame store. The server builds
+//! records in the room that a [`RecordSink`] gives. No code in this module
+//! knows about USB. The engine sends the frame of a bus request from the
+//! bytes of the request itself.
 
 use core::ops::Range;
 
@@ -37,30 +38,30 @@ mod wire;
 use engine::Order;
 
 pub use crate::records::{MAX_REQUEST, MAX_RESPONSE, RecordSink};
-/// Per-polarity entry cap on one edge drain: the result stays inside the
-/// largest response.
+/// The most entries of each polarity in one edge drain. With this cap the
+/// result fits in the largest response.
 pub const DRAIN_MAX: usize = 64;
 // A tinyboot FRAME at the largest data fits a response.
 const _: () = assert!(HEADER + 1 + 6 + MAX_TB_PAYLOAD <= MAX_RESPONSE);
 
-/// Returns the length of a record built in a sink's room, or 0, which
-/// queues nothing, for a record that did not fit. Every record fits in
+/// Returns the length of a record built in a sink's room. For a record that
+/// did not fit it returns 0, which queues nothing. Every record fits in
 /// [`MAX_RESPONSE`] bytes, so the 0 does not occur.
 fn built(record: Result<usize, EncodeError>) -> usize {
     record.unwrap_or(0)
 }
 
-/// An adapter-level action a request asked for: nothing the engine serves,
-/// everything the chip must. The server queues it (answering on the pipe);
-/// the chip drains via [`ProtocolServer::take_adapter_request`] and acts.
+/// An action a request asks of the chip, which the engine does not serve.
+/// The server answers the request on the pipe, and the port takes the
+/// action from [`ProtocolServer::take_adapter_request`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum AdapterRequest {
-    /// Hand the adapter to its own update loader (ADAPTER_IAP): flush the
-    /// pipe, so the request's DONE reaches the client, then enter the
-    /// chip's loader, which does not return.
+    /// Hand the adapter to its own update loader (ADAPTER_IAP). The port
+    /// flushes the pipe, so that the request's DONE reaches the client, and
+    /// then enters the chip's loader, which does not return.
     EnterLoader,
-    /// Drive the DUT power rails to this absolute state. A rail the board
+    /// Drive the target power rails to this absolute state. A rail the board
     /// lacks ([`Rails::present`]) is always false.
     SetRails {
         /// The 3V3 rail is on.
@@ -70,8 +71,8 @@ pub enum AdapterRequest {
     },
 }
 
-/// The board's target power rails, in the bits of the RAILS request: bit 0
-/// is 3V3, bit 1 is 5V (adapter-protocol sec 5).
+/// The board's target power rails, in the bits of the RAILS request. Bit 0
+/// is 3V3 and bit 1 is 5V (adapter-protocol sec 5).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rails {
     /// The rails the board has. A RAILS request leaves the others off.
@@ -80,18 +81,18 @@ pub struct Rails {
     pub boot: u8,
 }
 
-/// The bus request the engine is working on: its DONE echoes the kind and
-/// takes the kind's result layout.
+/// The bus request the engine is working on.
 #[derive(Debug, Clone, Copy)]
 struct Active {
     seq: u16,
     kind: u8,
-    /// A group read: a FRAME's slot is its list position, as the engine
-    /// numbers it. Every other request numbers the FRAMEs it sends.
+    /// The request is a group read. A FRAME's slot is then its list
+    /// position, as the engine numbers it. Every other request numbers the
+    /// FRAMEs it sends.
     chain: bool,
     /// The slot of the next FRAME, outside a chain.
     next_slot: u8,
-    /// Replies the engine counted whose FRAME was not sent: the ring
+    /// Replies the engine counted whose FRAME was not sent, because the ring
     /// overran the payload before its copy.
     lost: u16,
 }
@@ -108,23 +109,23 @@ impl Active {
     }
 }
 
-/// The header fields of the request being served, and `followed`: whether
-/// more bytes follow the request.
+/// The header fields of the request being served.
 #[derive(Debug, Clone, Copy)]
 struct RequestHead {
     kind: u8,
     seq: u16,
     class: Class,
+    /// Bytes follow the request, or the buffer ends behind it, so the
+    /// frame's CRC cannot go in the two bytes behind the request.
     followed: bool,
 }
 
-/// Adapter-level state the server owns: the chip requests not yet taken
-/// plus the rails mirror (the server is the rails' only writer after boot,
-/// so masked sets compose against it). Each request is a flag of its own,
-/// because one delivery may answer both before the chip takes either.
+/// The server is the only writer of the rails after boot, so a masked RAILS
+/// request is merged into `rails`. Each chip request is a flag of its own,
+/// because one call may answer both before the chip takes either.
 #[derive(Debug)]
 struct AdapterState {
-    /// The mirror changed since the chip last took a `SetRails`.
+    /// `rails` changed since the chip last took a `SetRails`.
     rails_dirty: bool,
     enter_loader: bool,
     rails: u8,
@@ -133,30 +134,59 @@ struct AdapterState {
     uptime_ticks: u64,
 }
 
-/// The adapter's side of the OSC adapter protocol: it serves the requests
+/// The adapter's side of the OSC adapter protocol. It serves the requests
 /// the pipe receives, drives the bus engine and turns its events into
 /// records.
+///
+/// # Main loop
+///
+/// The bus engine also runs in the chip's interrupts, so the port masks
+/// the engine's interrupts for the whole of every call that takes `bus`.
+/// One pass of the main loop runs these steps in this order:
+///
+/// 1. Call [`Pipe::poll`]. When [`Pipe::take_new_session`] returns true,
+///    call [`reset_session`](Self::reset_session).
+/// 2. Call [`Pipe::receive`] with a closure that calls
+///    [`set_uptime_ticks`](Self::set_uptime_ticks) and then
+///    [`on_pipe`](Self::on_pipe).
+/// 3. Call [`take_adapter_request`](Self::take_adapter_request). For
+///    [`AdapterRequest::EnterLoader`], call [`Pipe::flush`] and then enter
+///    the loader.
+/// 4. Call [`pump`](Self::pump) with [`Pipe::sink`], then
+///    [`Pipe::send_packet`].
+///
+/// [`Pipe::poll`]: crate::pipe::Pipe::poll
+/// [`Pipe::take_new_session`]: crate::pipe::Pipe::take_new_session
+/// [`Pipe::receive`]: crate::pipe::Pipe::receive
+/// [`Pipe::flush`]: crate::pipe::Pipe::flush
+/// [`Pipe::sink`]: crate::pipe::Pipe::sink
+/// [`Pipe::send_packet`]: crate::pipe::Pipe::send_packet
 #[derive(Debug)]
 pub struct ProtocolServer {
     /// A framing breach (adapter-protocol sec 3.5) or an accepted
-    /// ADAPTER_IAP, whose DONE is the last record (adapter-protocol
-    /// sec 5.3), ended the stream: every pipe byte is ignored until the next
-    /// session.
+    /// ADAPTER_IAP ended the stream. The DONE of an ADAPTER_IAP is the last
+    /// record (adapter-protocol sec 5.3). The server ignores every pipe byte
+    /// until the next session.
     ended: bool,
     features: u16,
-    /// The bus mode (adapter-protocol sec 6), osc until a SET_BUS moves it.
+    /// The bus mode (adapter-protocol sec 6). It is osc until a SET_BUS
+    /// changes it.
     mode: BusMode,
     active: Option<Active>,
     adapter: AdapterState,
 }
 
 impl ProtocolServer {
-    /// `features`: what the chip has (`Features::RAILS`,
-    /// `Features::ADAPTER_IAP`, `Features::TINYBOOT`).
-    /// The server drops any bit it has no handler for. INFO reports
-    /// `Features::INSTRUMENT` when the server is driven through
-    /// `on_pipe_instrumented`. `rails` is the board's rails and their state
-    /// at boot, which RAILS reports until a request changes it.
+    /// Returns a server for a board with `features` and `rails`.
+    ///
+    /// `features` holds the `u16` bits of [`Features`] for what the board
+    /// has: [`Features::RAILS`], [`Features::ADAPTER_IAP`] and
+    /// [`Features::TINYBOOT`]. INFO reports them. The server drops every
+    /// other bit, including [`Features::INSTRUMENT`]. INFO reports
+    /// INSTRUMENT when the port calls `on_pipe_instrumented`, which the
+    /// `instrument` cargo feature adds.
+    /// `rails` is the board's rails and their state at boot, which RAILS
+    /// reports until a request changes it.
     pub fn new(features: u16, rails: Rails) -> Self {
         Self {
             ended: false,
@@ -174,21 +204,34 @@ impl ProtocolServer {
         }
     }
 
-    /// Install the chip's boot diagnostics; every INFO carries them.
+    /// Stores the chip's boot diagnostics, which every INFO carries. INFO
+    /// takes its `uptime_ms` from [`set_uptime_ticks`](Self::set_uptime_ticks)
+    /// and not from `diag`.
     pub fn set_diag(&mut self, diag: Diag) {
         self.adapter.diag = diag;
     }
 
-    /// The chip's time since boot on the full-width `Deadline` tick count
-    /// (the engine's u32 domain wraps in minutes). Refreshed ahead of
-    /// `on_pipe`; INFO reports it as `uptime_ms`.
+    /// Sets the chip's time since boot, in ticks of the engine's `Deadline`
+    /// at full width (the engine's u32 tick count wraps in minutes). INFO
+    /// reports it as `uptime_ms`. The port sets it before every
+    /// [`on_pipe`](Self::on_pipe) (see [the main
+    /// loop](ProtocolServer#main-loop)), or INFO reports a stale uptime.
     pub fn set_uptime_ticks(&mut self, ticks: u64) {
         self.adapter.uptime_ticks = ticks;
     }
 
-    /// Drain a pending adapter-level request, if any. The chip polls this
-    /// after `on_pipe`; the matching response is already in the sink. The
-    /// rails come before the loader, which does not return.
+    /// Takes the next adapter request, if any. Its answer is already in the
+    /// sink.
+    ///
+    /// One call takes one request, and the rails come before the loader. A
+    /// request not taken waits for the next call. One `on_pipe` call can
+    /// answer a RAILS and an ADAPTER_IAP, and [`Pipe::receive`] does not
+    /// call `on_pipe` again when no bytes arrive. Thus the port calls this on
+    /// every pass of the main loop, after the receive (see [the main
+    /// loop](ProtocolServer#main-loop)), and not only after a receive that
+    /// took bytes.
+    ///
+    /// [`Pipe::receive`]: crate::pipe::Pipe::receive
     pub fn take_adapter_request(&mut self) -> Option<AdapterRequest> {
         let a = &mut self.adapter;
         if core::mem::take(&mut a.rails_dirty) {
@@ -203,13 +246,20 @@ impl ProtocolServer {
         }
     }
 
-    /// A new host session opened on the pipe (adapter-protocol sec 2):
-    /// cancel the outstanding op, so the new session finds the bus free and
-    /// in osc mode (the cancel returns a non-osc rate to 500000). The
-    /// carrier drops its own unsent bytes and the start of a request it
-    /// holds.
-    /// Adapter state (rails, diag, uptime) and the engine's fleet-facing
-    /// state are the bus's, not the session's, and persist.
+    /// Starts a new host session (adapter-protocol sec 2). Cancels the bus
+    /// request still running, so the new session finds the bus free and in
+    /// osc mode. The cancel sets a bus rate that is not an osc rate back to
+    /// 500000. The pipe drops the old session's records and requests
+    /// itself.
+    ///
+    /// The rails, the diagnostics, the uptime, the osc bus rate and the
+    /// response deadline (OSC_DEADLINE) belong to the bus and not to the
+    /// session. They stay as they are. An adapter request that the port has
+    /// not taken yet also stays: the server answered it in the old session,
+    /// and the port still acts on it.
+    ///
+    /// The port masks the engine's interrupts for the call (see [the main
+    /// loop](ProtocolServer#main-loop)).
     pub fn reset_session<P: Providers>(&mut self, bus: &mut BusController<P>) {
         self.ended = false;
         self.active = None;
@@ -218,21 +268,28 @@ impl ProtocolServer {
     }
 
     /// Serves the whole requests at the front of `bytes`. Returns how many
-    /// bytes it took and the bytes of the frame store the bus still sends
-    /// from, which the pipe must not write over: the pair the closure of
-    /// [`Pipe::receive`] returns. `bytes` are where the pipe's bytes not yet taken
-    /// are in the bus's frame store, in the order received, and they are
-    /// parsed where they are. A request drives the engine and answers into
-    /// `sink`, and it is taken only while `sink` has a slot for its answer
-    /// (adapter-protocol sec 3). The server stops short at a request the
-    /// sink has no slot for, or at the start of a request whose rest has not
-    /// arrived. The caller offers the bytes left again, with the rest of the
-    /// request behind them. After a framing breach or an accepted
-    /// ADAPTER_IAP every byte is taken and ignored.
+    /// bytes it took and the bytes of the frame store that the bus still
+    /// sends from. The pipe must not write over those bytes. The closure of
+    /// [`Pipe::receive`] returns this pair. `bytes` is the position of the
+    /// pipe's bytes that the server has not taken yet. The position is in
+    /// the bus's frame store, and the bytes are in the order the pipe
+    /// received them. The server parses them in place. Each request drives
+    /// the engine and writes its answer into `sink`. The server takes a
+    /// request only while `sink` has room for its answer (adapter-protocol
+    /// sec 3). The server stops before a request that the sink has no room
+    /// for, or before a request whose rest has not arrived. The caller then
+    /// offers the bytes that are left again, with the rest of the request
+    /// behind them. After a framing breach or an accepted ADAPTER_IAP, the
+    /// server takes and ignores every byte.
     ///
-    /// A bus request's frame is sent from the request's own bytes, with its
-    /// CRC in the two bytes behind the request when nothing follows it in
-    /// `bytes`.
+    /// The port masks the engine's interrupts for the whole call, not for
+    /// each request, so that a CAL train starts only after the call has
+    /// served the rest of the OUT packet (adapter-protocol sec 11.5). See
+    /// [the main loop](ProtocolServer#main-loop).
+    ///
+    /// The engine sends a bus request's frame from the request's own bytes.
+    /// The CRC goes in the two bytes behind the request when nothing follows
+    /// it in `bytes`.
     ///
     /// The bus's frame store is the pipe's request buffer, so a port whose
     /// [`FrameStore::LEN`] is not [`REQUEST_BUFFER_LEN`] does not build:
@@ -279,8 +336,9 @@ impl ProtocolServer {
     /// server.on_pipe(0..0, &mut bus, &mut Sink);
     /// ```
     ///
-    /// The instrument requests answer UNSUPPORTED, and INFO does not report
-    /// the INSTRUMENT feature: `on_pipe_instrumented` serves them.
+    /// This entry point answers the instrument requests UNSUPPORTED, and
+    /// INFO does not report the INSTRUMENT feature. `on_pipe_instrumented`
+    /// serves those requests.
     ///
     /// [`FrameStore::LEN`]: osc_bus_controller::traits::FrameStore::LEN
     /// [`REQUEST_BUFFER_LEN`]: crate::pipe::REQUEST_BUFFER_LEN
@@ -295,9 +353,10 @@ impl ProtocolServer {
     }
 
     /// [`on_pipe`](Self::on_pipe) for a port whose engine providers also
-    /// implement [`InstrumentProviders`]: it serves the instrument requests
-    /// (adapter-protocol sec 9) as well, and INFO reports the INSTRUMENT
-    /// feature.
+    /// implement [`InstrumentProviders`]. It also serves the instrument
+    /// requests (adapter-protocol sec 9), and INFO reports the INSTRUMENT
+    /// feature. The engine's interrupts stay masked for the whole call, as
+    /// for `on_pipe`.
     #[cfg(feature = "instrument")]
     pub fn on_pipe_instrumented<P: InstrumentProviders>(
         &mut self,
@@ -338,8 +397,9 @@ impl ProtocolServer {
         (taken, bus.held().map(|h| h.at..h.end()))
     }
 
-    /// Drain engine events into records while `sink` has room. Call freely
-    /// (idle loop, after ISR wakes, after `on_pipe`).
+    /// Builds the records of the engine's events while `sink` has room. The
+    /// main loop can call it at any time, with the engine's interrupts
+    /// masked for the call (see [the main loop](ProtocolServer#main-loop)).
     pub fn pump<P: Providers>(&mut self, bus: &mut BusController<P>, sink: &mut impl RecordSink) {
         let mut idle = false;
         while !idle && sink.record(|out| self.pump_one(bus, out, &mut idle)) {}
@@ -348,8 +408,8 @@ impl ProtocolServer {
     /// Builds the record of the next engine event in `out` and returns its
     /// length. Sets `idle` when no event waits. An event no request owns
     /// builds nothing (adapter-protocol sec 3), and neither does a reply
-    /// whose payload the receive ring overran before the copy: the exchange
-    /// result counts it in `laps` and not in `frames`.
+    /// whose payload the receive ring overran before the copy. The exchange
+    /// result counts such a reply in `laps` and not in `frames`.
     fn pump_one<P: Providers>(
         &mut self,
         bus: &mut BusController<P>,
@@ -421,8 +481,8 @@ impl ProtocolServer {
         })
     }
 
-    /// Counts a reply of the active request, `copied` false for one whose
-    /// FRAME is not sent, and returns the slot a sent FRAME carries.
+    /// Counts a reply of the active request and returns the slot that a sent
+    /// FRAME carries. `copied` is false for a reply whose FRAME is not sent.
     fn frame_slot(&mut self, copied: bool, engine_slot: u8) -> Option<u8> {
         let a = self.active.as_mut()?;
         if !copied {
@@ -438,8 +498,8 @@ impl ProtocolServer {
     }
 
     /// Serves the request at the front of `bytes` if it is whole. Returns
-    /// the bytes it took, 0 while the request is not whole, and the length
-    /// of the record built in `out`, 0 for none.
+    /// the bytes it took (0 while the request is not whole) and the length
+    /// of the record built in `out` (0 for none).
     fn take<P: Providers, E: Entry<P>>(
         &mut self,
         bytes: Range<usize>,
@@ -448,11 +508,11 @@ impl ProtocolServer {
     ) -> (usize, usize) {
         let avail = bytes.len();
         let features = self.features | E::INSTRUMENT;
-        // The request is parsed where it is and named by place: the borrow
-        // of the store ends before the bus is used.
+        // The request is parsed in place and named by its position, so the
+        // borrow of the store ends before the bus is used.
         let (kind, seq, len, admitted) = {
-            // The pipe offers no byte of the held frame; one it did would
-            // wait here until the wire is released.
+            // The pipe offers no byte of the held frame. If it did, that byte
+            // would wait here until the wire is released.
             let Ok(b) = bus.store(bytes.clone()) else {
                 return (0, 0);
             };
@@ -500,8 +560,8 @@ impl ProtocolServer {
         built(response::framing(out))
     }
 
-    /// One admitted request whose body parsed. Returns the length of the
-    /// answer built in `out`, 0 when the answer comes later.
+    /// Serves one admitted request whose body parsed. Returns the length of
+    /// the answer built in `out`, or 0 when the answer comes later.
     fn request<P: Providers, E: Entry<P>>(
         &mut self,
         head: RequestHead,
@@ -584,7 +644,7 @@ impl ProtocolServer {
         }
     }
 
-    /// Returns the length of the ERROR built in `out`, 0 when the engine
+    /// Returns the length of the ERROR built in `out`, or 0 when the engine
     /// took the command.
     fn submit<P: Providers>(
         &mut self,
@@ -613,11 +673,12 @@ trait Entry<P: Providers> {
     /// `Features::INSTRUMENT` for an entry that serves them, else 0.
     const INSTRUMENT: u16;
 
-    /// Serves an instrument request; see [`wire::handle`].
+    /// Serves an instrument request. See [`wire::handle`].
     fn wire(op: wire::Op, kind: u8, seq: u16, bus: &mut BusController<P>, out: &mut [u8]) -> usize;
 }
 
-/// [`ProtocolServer::on_pipe`]: no instrument requests.
+/// The entry of [`ProtocolServer::on_pipe`], which serves no instrument
+/// requests.
 struct Plain;
 
 impl<P: Providers> Entry<P> for Plain {
@@ -630,7 +691,7 @@ impl<P: Providers> Entry<P> for Plain {
     }
 }
 
-/// [`ProtocolServer::on_pipe_instrumented`].
+/// The entry of [`ProtocolServer::on_pipe_instrumented`].
 #[cfg(feature = "instrument")]
 struct Instrumented;
 

@@ -1,11 +1,12 @@
-//! Endpoint 0: the descriptors and the state of the control transfer in
-//! progress. The pipe answers each request (`Pipe::on_setup`); this file
-//! holds what it answers with.
+//! Endpoint 0. The pipe answers each request in `Pipe::on_setup`. This
+//! module holds what it answers with: the descriptors and the state of the
+//! control transfer in progress.
 //!
-//! Identity: 1209:0001 is pid.codes' testing PID, for pre-release use only.
-//! The switch to a permanent PID must bump bcdDevice, because Windows caches
-//! MS OS descriptors per VID, PID and bcdDevice. MS OS 2.0 rides the BOS so
-//! WinUSB binds without a driver install. macOS and Linux ignore it.
+//! The USB identity 1209:0001 is the testing PID of pid.codes, for
+//! pre-release use only. The switch to a permanent PID must bump bcdDevice,
+//! because Windows caches MS OS descriptors per VID, PID and bcdDevice. The
+//! MS OS 2.0 descriptors go in the BOS, so WinUSB binds with no driver
+//! install. macOS and Linux ignore them.
 
 use osc_adapter_protocol::usb::{
     EP_IN, EP_OUT, INTERFACE, INTERFACE_CLASS, INTERFACE_PROTOCOL, INTERFACE_STRING,
@@ -32,8 +33,9 @@ const DESC_BOS: u8 = 0x0F;
 const DEVICE_DESC: [u8; 18] = [
     18, DESC_DEVICE,
     0x10, 0x02,             // bcdUSB 2.10 (BOS-capable)
-    // Class at the interface, 00 here: a device-level vendor class gets no
-    // OS composite driver, so nothing ever configures it (measured).
+    // The class is at the interface, so it is 00 here. A device-level vendor
+    // class gets no OS composite driver, so nothing ever configures the
+    // device (measured).
     0x00, 0x00, 0x00,
     EP0_MPS as u8,
     (VID & 0xFF) as u8, (VID >> 8) as u8,
@@ -43,7 +45,7 @@ const DEVICE_DESC: [u8; 18] = [
     1,                      // one configuration
 ];
 
-/// Where DEVICE_DESC holds iSerialNumber.
+/// The index of iSerialNumber in DEVICE_DESC.
 const I_SERIAL_NUMBER: usize = 16;
 
 #[rustfmt::skip]
@@ -55,8 +57,9 @@ const QUALIFIER_DESC: [u8; 10] = [
     1, 0,
 ];
 
-/// Config + interface + two bulk endpoints; `mps` is speed-dependent,
-/// `max_power` in units of 2 mA. `kind` is `DESC_CONFIG`, or
+/// The configuration, the interface and the two bulk endpoints. `mps`
+/// depends on the speed, and `max_power` is in units of 2 mA. `kind` is
+/// `DESC_CONFIG`, or
 /// `DESC_OTHER_SPEED` for the same configuration at the other speed.
 fn config_desc(dst: &mut [u8], kind: u8, mps: usize, max_power: u8) -> usize {
     #[rustfmt::skip]
@@ -94,8 +97,9 @@ const BOS_DESC: [u8; 33] = [
 
 const MS_OS_DESC_LEN: usize = 10 + 20 + 132;
 
-/// MS OS 2.0 descriptor set: header + WINUSB compatible ID + the
-/// DeviceInterfaceGUIDs registry property clients enumerate by.
+/// The MS OS 2.0 descriptor set. It holds the header, the WINUSB compatible
+/// ID and the DeviceInterfaceGUIDs registry property that clients enumerate
+/// by.
 pub(super) fn ms_os_desc(dst: &mut [u8]) -> usize {
     let mut n = 0;
     let mut put = |bytes: &[u8]| {
@@ -135,8 +139,8 @@ pub const SERIAL_MAX: usize = 16;
 /// What the device descriptors say about the board the pipe runs on.
 #[derive(Debug)]
 pub struct Identity<'a> {
-    /// The product string, at most 126 UTF-16 code units: one string
-    /// descriptor.
+    /// The product string, at most 126 UTF-16 code units. That is the most
+    /// one string descriptor holds.
     pub product: &'static str,
     /// The serial number, at most [`SERIAL_MAX`] bytes, such as the chip's
     /// unique ID. The serial number string is its bytes in lowercase hex,
@@ -152,17 +156,17 @@ pub struct Identity<'a> {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(super) enum Ep0 {
     Idle,
-    /// Streaming `stage[pos..len]` to the host, 64 B per IN. `zlp`: a data
-    /// stage shorter than wLength that ends on a full packet ends with a
-    /// zero-length packet (USB 2.0 sec 8.5.3.2).
+    /// Sends `stage[pos..len]` to the host, 64 B per IN. `zlp` marks a data
+    /// stage shorter than wLength. Such a stage that ends on a full packet
+    /// ends with a zero-length packet (USB 2.0 sec 8.5.3.2).
     DataIn {
         pos: usize,
         len: usize,
         zlp: bool,
     },
-    /// Zero-length OUT closes an IN data phase.
+    /// A zero-length OUT closes an IN data phase.
     StatusOut,
-    /// Zero-length IN closes a no-data request.
+    /// A zero-length IN closes a no-data request.
     StatusIn,
 }
 
@@ -207,7 +211,8 @@ impl Control {
 
     /// Writes descriptor `kind` number `idx` into the stage and returns its
     /// length, or `None` for a descriptor the device does not have. A
-    /// device that cannot run at high speed has no qualifier.
+    /// device that cannot run at high speed has neither the qualifier nor
+    /// the other-speed configuration.
     pub(super) fn load_descriptor(
         &mut self,
         kind: u8,
@@ -272,8 +277,8 @@ impl Control {
         }
     }
 
-    /// The serial number in hex as a string descriptor body; returns the
-    /// total length.
+    /// Writes the serial number in hex as a string descriptor body and
+    /// returns the total length.
     fn serial_string(&mut self) -> usize {
         let digits = b"0123456789abcdef";
         let mut at = 2;
@@ -287,8 +292,8 @@ impl Control {
         at
     }
 
-    /// `s` in UTF-16LE as a string descriptor body; returns the total
-    /// length.
+    /// Writes `s` in UTF-16LE as a string descriptor body and returns the
+    /// total length.
     fn utf16_string(&mut self, s: &str) -> usize {
         let mut n = 2;
         let (units, _) = self.stage[2..].as_chunks_mut::<2>();

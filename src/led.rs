@@ -1,6 +1,7 @@
-//! Activity LED: each pulse lights the LED for a fixed stretch, and a pulse
-//! inside a running stretch extends it. Dark at idle. Time arrives as the
-//! caller's tick count, so the driver needs no clock of its own.
+//! The activity LED. Each pulse lights the LED for a fixed stretch, and a
+//! pulse inside a running stretch extends it. The LED is dark at idle. The
+//! caller gives the time as its tick count, so the driver needs no clock of
+//! its own.
 
 use osc_bus_controller::traits::tick_reached;
 
@@ -11,9 +12,9 @@ pub struct Led<P: DigitalOut> {
     pin: P,
     active: Level,
     pulse_ticks: u32,
-    /// End of the running stretch. Latched out once reached: a bare tick
-    /// comparison would fire again every half wrap of the tick domain and
-    /// strobe the idle LED.
+    /// End of the running stretch. It is cleared once reached, because a
+    /// bare tick comparison would fire again every half wrap of the tick
+    /// domain and strobe the idle LED.
     until: Option<u32>,
     on: bool,
 }
@@ -30,9 +31,10 @@ impl<P: DigitalOut> core::fmt::Debug for Led<P> {
 }
 
 impl<P: DigitalOut> Led<P> {
-    /// `active` is the level that lights the LED. `pin` must already sit at
-    /// the other one, since the driver starts dark and writes only on a
-    /// change.
+    /// Returns a dark LED on `pin`. `active` is the level that lights the
+    /// LED. `pin` must already be at the other level, because the driver
+    /// writes only on a change. `pulse_ticks` is the length of one stretch, in the
+    /// ticks of `now`.
     pub fn new(pin: P, active: Level, pulse_ticks: u32) -> Self {
         Self {
             pin,
@@ -48,8 +50,8 @@ impl<P: DigitalOut> Led<P> {
         self.until = Some(now.wrapping_add(self.pulse_ticks));
     }
 
-    /// Ends a stretch that has run out and drives the pin on a change.
-    /// Called every main-loop pass.
+    /// Ends a stretch that has run out and drives the pin on a change. The
+    /// caller calls it on every pass of the main loop.
     pub fn poll(&mut self, now: u32) {
         if let Some(until) = self.until
             && tick_reached(now, until)
