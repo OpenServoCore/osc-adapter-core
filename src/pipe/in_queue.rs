@@ -1,4 +1,4 @@
-//! The IN queue: response records staged in the IN storage between the
+//! The IN queue. It holds the response records in the IN storage between the
 //! protocol server and the bulk IN packets. The server builds each record in
 //! room the queue reserves in the storage, and the controller sends each
 //! packet straight from it.
@@ -8,7 +8,7 @@ use dma_buffers::queue::Queue;
 use crate::records::{MAX_RESPONSE, RecordSink};
 
 /// Bytes of IN storage the [`Endpoints`](crate::traits::Endpoints)
-/// provider owns. Sized so a whole RX ring of statuses fits.
+/// provider owns. A whole RX ring of statuses fits in it.
 pub const IN_QUEUE_LEN: usize = 4096;
 
 /// The alignment of every bulk IN packet's start in the IN storage. A
@@ -16,8 +16,8 @@ pub const IN_QUEUE_LEN: usize = 4096;
 /// divides it.
 pub const IN_ALIGN: usize = 4;
 
-/// Where the records stand in the IN storage. A record never splits across
-/// the end of the storage, so every packet is one contiguous span.
+/// The positions of the records in the IN storage. A record never splits
+/// across the end of the storage, so every packet is one contiguous span.
 pub(super) type InQueue = Queue<IN_QUEUE_LEN, IN_ALIGN>;
 
 /// The IN queue as the protocol server's [`RecordSink`]. Each record goes in
@@ -43,9 +43,10 @@ impl RecordSink for InSink<'_> {
     }
 }
 
-/// Every burst ends in a short packet (adapter-protocol sec 11). A host read completes
-/// only on one, so a burst that ends on a full packet sits unread until the
-/// next record arrives unless a zero-length packet follows.
+/// Every burst ends in a short packet (adapter-protocol sec 11). A host read
+/// completes only on a short packet. Thus a burst that ends on a full packet
+/// stays unread until the next record arrives, unless a zero-length packet
+/// follows.
 pub(super) fn owes_zlp(sent: usize, mps: usize, drained: bool) -> bool {
     sent == mps && drained
 }

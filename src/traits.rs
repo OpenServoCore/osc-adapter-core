@@ -1,7 +1,7 @@
-//! The interfaces the adapter's own drivers run on: the USB endpoints under
-//! the pipe and the digital output the board's LED and rails are driven
-//! through. Chip providers implement them over real peripherals, tests
-//! over recording fakes. The engine's interfaces are in
+//! The interfaces the adapter's own drivers run on. They are the USB
+//! endpoints under the pipe and the digital output that drives the board's
+//! LED and rails. Chip providers implement them over real peripherals, and
+//! tests implement them over recording fakes. The engine's interfaces are in
 //! `osc_bus_controller::traits`.
 
 use core::ops::Range;
@@ -29,18 +29,25 @@ pub enum UsbEvent {
         ep: u8,
         /// The packet's length in bytes.
         len: usize,
-        /// The packet carried the data toggle expected.
+        /// The packet carried the expected data toggle.
         toggle_ok: bool,
     },
 }
 
-/// The USB device controller as the pipe driver uses it: endpoint 0 for
-/// control transfers and one bulk pair on endpoint 1.
+/// The USB device controller as the pipe driver uses it. The driver uses
+/// endpoint 0 for control transfers and one bulk pair on endpoint 1.
 ///
 /// The driver is written for a controller that moves packets to and from
 /// RAM by DMA and leaves the data toggles and the NAK timing to software.
 /// A port meets these requirements:
 ///
+/// - Calls. The driver calls every method from the main loop, through
+///   [`Pipe`](crate::pipe::Pipe), and never from an interrupt.
+/// - Packet lengths. [`in_send`](Endpoints::in_send) is called with `len`
+///   0 for a zero-length packet. An
+///   [`OutComplete`](UsbEvent::OutComplete) on the bulk OUT endpoint gives
+///   a `len` of at most the `mps` passed to
+///   [`open_bulk`](Endpoints::open_bulk).
 /// - Data toggles. The driver keeps the toggle of every endpoint. Each
 ///   packet goes out on the toggle the driver passes (`data1`), and a
 ///   received packet on the wrong toggle is given with `toggle_ok` false. A
@@ -50,12 +57,15 @@ pub enum UsbEvent {
 ///   [`open_bulk`](Endpoints::open_bulk) put them back to DATA0.
 /// - Events taken and finished. While a transfer event is taken and not
 ///   yet finished, the host gets NAK on that endpoint, so the driver arms
-///   its answer before the host can see the endpoint again. A controller
-///   that does not hold the host off by itself is held off by its provider
-///   from [`next_event`](Endpoints::next_event) to
+///   its answer before the host can see the endpoint again. For a controller
+///   that does not hold the host off by itself, the provider holds the host
+///   off from [`next_event`](Endpoints::next_event) to
 ///   [`finish`](Endpoints::finish).
 /// - Buffers. The provider owns every buffer the controller reads or
 ///   writes: endpoint 0's, the IN storage and the request buffer. The
+///   request buffer is also the memory of the bus engine's
+///   [`FrameStore`](osc_bus_controller::traits::FrameStore), and both are
+///   [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN) bytes. The
 ///   driver names a bulk IN packet by its address in the IN storage and an
 ///   OUT packet by its offset in the request buffer, each a multiple of
 ///   [`PACKET_ALIGN`](Endpoints::PACKET_ALIGN).
@@ -71,26 +81,26 @@ pub enum UsbEvent {
 ///   and [`high_speed`](Endpoints::high_speed) say.
 pub trait Endpoints {
     /// True for a controller that can run at high speed, also when the USB
-    /// connection runs at full speed. A controller that cannot has DEVICE_QUALIFIER
-    /// stalled (USB 2.0 sec 9.6.2).
+    /// connection runs at full speed. For a controller that cannot, the
+    /// driver stalls DEVICE_QUALIFIER and OTHER_SPEED_CONFIGURATION (USB 2.0
+    /// sec 9.6.2 and 9.6.4).
     const HIGH_SPEED_CAPABLE: bool;
-    /// The alignment, a power of two, of every bulk packet the driver
-    /// passes ([`in_send`](Self::in_send),
-    /// [`out_accept`](Self::out_accept), [`out_park`](Self::out_park)) and
-    /// of the buffers they lie in. It divides
-    /// [`IN_ALIGN`](crate::pipe::IN_ALIGN).
+    /// The alignment of every bulk packet the driver passes
+    /// ([`in_send`](Self::in_send), [`out_accept`](Self::out_accept),
+    /// [`out_park`](Self::out_park)) and of the buffers they lie in. It is a
+    /// power of two and divides [`IN_ALIGN`](crate::pipe::IN_ALIGN).
     const PACKET_ALIGN: usize;
 
     /// Takes the next controller event. A flag that needs no driver action
     /// (a suspend, a token the device does not use) is cleared here and
     /// gives `None`. A transfer flag set beside a SETUP's flag is given
-    /// first: its transaction ended before the SETUP's, so it belongs to the
+    /// first. Its transaction ended before the SETUP's, so it belongs to the
     /// session the SETUP may close.
     fn next_event(&mut self) -> Option<UsbEvent>;
-    /// Clears the flag behind `event`, and no other. Called once the driver
-    /// has armed its answer to it. A SETUP's flag set beside a transfer flag
-    /// stays set, and [`next_event`](Self::next_event) gives it once the
-    /// transfer is finished. A finished bus reset leaves the device at
+    /// Clears the flag behind `event`, and no other. The driver calls it
+    /// after it has armed its answer to the event. A SETUP's flag set beside
+    /// a transfer flag stays set, and [`next_event`](Self::next_event) gives
+    /// it once the transfer is finished. A finished bus reset leaves the device at
     /// address 0.
     fn finish(&mut self, event: UsbEvent);
     /// Returns true when the USB connection runs at high speed.
@@ -101,8 +111,8 @@ pub trait Endpoints {
     /// takes the new one after it (USB 2.0 sec 9.4.6). The provider of a
     /// controller that times the change itself hands the address over here.
     /// The provider of one that takes a new address at once holds it until
-    /// the IN completion of the status stage is finished. A held address is
-    /// dropped by the next SETUP or bus reset.
+    /// the IN completion of the status stage is finished. The next SETUP or
+    /// bus reset drops a held address.
     fn set_address(&mut self, addr: u8);
 
     /// Points endpoint 0 at its buffer and parks both directions on NAK.
@@ -119,16 +129,16 @@ pub trait Endpoints {
     /// Stalls both directions of endpoint 0 until the next SETUP.
     fn ep0_stall(&mut self);
 
-    /// Enables the bulk pair with `mps`-byte packets: both directions wait
+    /// Enables the bulk pair with `mps`-byte packets. Both directions wait
     /// on NAK with DATA0.
     fn open_bulk(&mut self, mps: usize);
     /// Disables the bulk pair and parks both directions on NAK.
     fn close_bulk(&mut self);
     /// Returns the IN storage of [`IN_QUEUE_LEN`] bytes, aligned to
     /// [`PACKET_ALIGN`](Self::PACKET_ALIGN). The pipe calls it once, when
-    /// it is made, and keeps the storage for the rest of the program. The
-    /// bytes of an armed IN packet are not written until its IN completes
-    /// or the endpoint is parked.
+    /// the pipe is made, and keeps the storage for the rest of the program.
+    /// The driver does not write the bytes of an armed IN packet until its
+    /// IN completes or the endpoint is parked.
     ///
     /// # Safety
     ///
@@ -139,19 +149,17 @@ pub trait Endpoints {
     unsafe fn in_storage(&mut self) -> &'static mut [u8; IN_QUEUE_LEN];
     /// Copies the bytes at `from` of the request buffer to `to`, as
     /// `slice::copy_within` does, and makes no reference to the buffer. The
-    /// buffer is [`REQUEST_BUFFER_LEN`](crate::pipe::REQUEST_BUFFER_LEN)
-    /// bytes, aligned to [`PACKET_ALIGN`](Self::PACKET_ALIGN), the same
-    /// memory the bus's
-    /// [`FrameStore`](osc_bus_controller::traits::FrameStore) sends frames
-    /// from. The driver moves only bytes it owns, while the OUT endpoint is
-    /// parked, and never over a frame the bus sends from.
+    /// buffer is aligned to [`PACKET_ALIGN`](Self::PACKET_ALIGN). The
+    /// driver moves only bytes it owns, while the OUT endpoint is parked,
+    /// and never over a frame the bus sends from.
     ///
     /// # Panics
     ///
     /// Panics if either span reaches past the buffer.
     fn move_request(&mut self, from: Range<usize>, to: usize);
     /// Arms the `len` bytes of the IN storage at `packet` on the given
-    /// toggle: the endpoint's DMA address, then the length, then ACK.
+    /// toggle. It sets the endpoint's DMA address, then the length, then
+    /// ACK.
     /// `packet` points into the IN storage and is a multiple of
     /// [`PACKET_ALIGN`](Self::PACKET_ALIGN).
     fn in_send(&mut self, packet: *const u8, len: usize, data1: bool);
@@ -163,10 +171,10 @@ pub trait Endpoints {
     /// Points the bulk OUT endpoint at `offset` of the request buffer, then
     /// lets it accept the next packet there. `offset` is a multiple of
     /// [`PACKET_ALIGN`](Self::PACKET_ALIGN) with room for one packet behind
-    /// it. The endpoint
-    /// is parked when this is called. The address is written from the main
-    /// loop with no flag pending, so a packet the endpoint refuses may be on
-    /// its way meanwhile (see [`out_park`](Self::out_park)).
+    /// it. The endpoint is parked when the driver calls this. The provider
+    /// writes the address from the main loop with no flag pending, so a
+    /// packet the endpoint refuses may be on its way at that time (see
+    /// [`out_park`](Self::out_park)).
     fn out_accept(&mut self, offset: usize);
     /// Parks the bulk OUT endpoint on NAK, points it at `offset` of the
     /// request buffer and sets the toggle the next packet must carry.
@@ -176,19 +184,19 @@ pub trait Endpoints {
     ///
     /// Three windows rely on the controller not writing a packet it refuses
     /// with NAK at all, and on it taking a new address at once. The manual
-    /// states neither. A CH32V305 was seen to keep to both: a host wrote
-    /// transfers of 40 KB without reading until the endpoint parked for
-    /// good, 600 times at full speed and 600 at high speed, which opens
-    /// all three windows, and every request was answered whole. A port to
-    /// another controller has to show the same of it, or keep every byte
-    /// in use out of the parked room in these windows too.
+    /// states neither. A CH32V305 was seen to keep to both at full speed
+    /// and at high speed. A host wrote transfers of 40 KB without reading
+    /// until the endpoint parked for good, which opens all three windows,
+    /// and the adapter answered every request whole. A port to another
+    /// controller has to show the same for that controller, or keep every
+    /// byte in use out of the parked room in these windows too.
     ///
     /// - Between an OUT completion and its service the endpoint still
-    ///   points at the packet just received, so a refused packet lands on
-    ///   that packet.
-    /// - With the buffer run to its end the endpoint parks at the base, and
-    ///   the driver may move the start of a request to the base before the
-    ///   accept. The moved bytes then lie under the parked address until
+    ///   points at the packet just received, so the controller writes a
+    ///   refused packet over that packet.
+    /// - When the buffer runs to its end, the endpoint parks at the base,
+    ///   and the driver may move the start of a request to the base before
+    ///   the accept. The moved bytes then lie under the parked address until
     ///   [`out_accept`](Self::out_accept) rewrites it, and a refused packet
     ///   written in between overwrites the request start.
     /// - [`out_accept`](Self::out_accept) rewrites the address with no flag
